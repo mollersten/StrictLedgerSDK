@@ -44,7 +44,8 @@ process crashes.
 - [Take back a grant](#take-back-a-grant)
 - [Export the ledger and balances](#export-the-ledger-and-balances)
 - [Show or delete a customer's data](#show-or-delete-a-customers-data)
-- [Reconcile with Stripe](#reconcile-with-stripe)
+- [Connect Stripe](#connect-stripe): payments become credits by themselves
+- [Reconcile with Stripe](#reconcile-with-stripe), if you'd rather do it in your own code
 - [Move customers from another system](#move-customers-from-another-system)
 - [Account settings](#account-settings)
 - [Errors](#errors)
@@ -52,6 +53,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.9](#upgrading-from-09)
 - [Upgrading from 0.8](#upgrading-from-08)
 - [Upgrading from 0.7](#upgrading-from-07)
 - [Upgrading from 0.6](#upgrading-from-06)
@@ -804,8 +806,9 @@ await ledger.deleteCustomer("cus_123"); // for good
 ```
 
 - **`getCustomerData`** returns everything: balances, every ledger entry,
-  every charge and hold, credits that expire, the items they own, and the
-  requests of the last days with their stored answers.
+  every charge and hold, credits that expire, the items they own, the requests
+  of the last days with their stored answers, and their payments in your
+  [connected Stripe](#connect-stripe).
 - **`deleteCustomer`** deletes all of that at once. **It can't be undone.**
   Credits they have left are lost, so refund them first if you owe them
   that, and save what your bookkeeping has to keep.
@@ -828,7 +831,114 @@ await ledger.deleteCustomer("cus_123"); // for good
 
 Both work with test keys too, and neither counts as an action.
 
+## Connect Stripe
+
+Connect your own Stripe, and your customers' payments become credits by
+themselves: no webhook to write or host. A refund takes back what's still
+unspent. You still make the payment page and keep the money; we never ask for a
+Stripe API key.
+
+**1. Connect it once.** Press "connect live payments" on
+[your dashboard](https://strictledger.com/dashboard#stripe). It gives you an
+address. Add it as a webhook in Stripe, with the events the dashboard lists and the
+latest API version (one from before `2024-10-28` doesn't report refunds), and
+paste the webhook's signing secret on the dashboard. Do the same with "connect
+sandbox payments" and your Stripe sandbox to try it out: those credits go to the
+customers of your [test key](#test-mode).
+
+**2. Say who pays, and what it buys**, in the payment's metadata:
+
+```ts
+await stripe.checkout.sessions.create({
+  mode: "payment",
+  line_items: [{ price: "price_1000_credits", quantity: 1 }],
+  success_url: "https://example.com/thanks",
+  payment_intent_data: {
+    metadata: {
+      strictledger_customer: "cus_123", // your own id for the customer
+      strictledger_credits: "1000",
+    },
+  },
+});
+```
+
+That's all. The credits are there about a second after the payment, and never
+expire. Set the metadata on your server, never from what a browser sends.
+
+**A subscription** gives credits every period. They expire a day after the period
+that was paid for, so a renewal that takes an hour doesn't leave a gap:
+
+```ts
+await stripe.checkout.sessions.create({
+  mode: "subscription",
+  line_items: [{ price: "price_monthly", quantity: 1 }],
+  success_url: "https://example.com/thanks",
+  subscription_data: {
+    metadata: { strictledger_customer: "cus_123", strictledger_credits: "5000" },
+  },
+});
+```
+
+**A Payment Link** for a one-off payment needs no code: put `strictledger_credits` in the link's
+metadata, and your customer's id in its address, as
+`https://buy.stripe.com/…?client_reference_id=cus_123`. Stripe allows letters,
+digits, `-` and `_` in it. Whoever pays can change the address, but only to give
+someone else the credits they paid for. A link for a subscription can't be used this
+way, since a subscription's invoices don't get the customer's id from the link. Use
+the code above for those.
+
+**A payment you make yourself**, such as an automatic top-up on a saved card,
+works the same: put the two fields in the PaymentIntent's metadata.
+
+| What happens in Stripe | What happens to the credits |
+| --- | --- |
+| A payment with both fields succeeds (a bank payment: when the money arrives) | They're added, once, however often Stripe reports it |
+| A subscription's first invoice or a renewal is paid | They're added, and expire a day after the period |
+| A payment is refunded, all or part of it | The same share is taken back, as far as it's unspent |
+| A dispute withdraws the money | The same as a refund |
+| The refund fails, or you win the dispute | What was taken is given back, without an expiry date |
+| Anything else, or a payment without `strictledger_credits` | Nothing |
+
+- **Find a payment's credits:** the ledger entry's `idempotencyKey` is Stripe's
+  id, so `listLedger({ idempotencyKey: "pi_…" })` finds it, and `in_…` for a
+  subscription's invoice.
+- **When something can't be done**, such as a payment without a customer or a
+  refund of credits that were already spent, the dashboard lists it and we email
+  you, once a day at most.
+- **Your plan's limits don't apply:** a payment isn't an action, so a busy hour
+  never holds back credits that someone paid for.
+- **The number of credits is what you write.** A quantity, a discount or another
+  currency on the payment page doesn't change it. If a discount makes it free,
+  nothing was paid, and nothing is added.
+- **Already adding credits in your own webhook?** Remove that code when you
+  connect. If it uses the PaymentIntent id (`pi_…`) as the idempotency key, as
+  [below](#reconcile-with-stripe), nothing is added twice while you switch, but
+  its `addCredits` throws `idempotency_key_mismatch` when we were first. With
+  another key, the credits are added twice.
+- **A free trial, or a new plan in the middle of a period**, adds nothing: use
+  `addCredits` for those. The next renewal follows the metadata, so change it
+  with the plan.
+- **A refund of a subscription's payment** takes nothing back, since the credits
+  expire with the period. To take them back at once:
+
+  ```ts
+  const { entries } = await ledger.listLedger({ idempotencyKey: "in_…" });
+  const grant = entries.find((e) => e.entryType === "GRANT");
+  if (grant) await ledger.revokeGrant(grant.tenantId, grant.id, { reason: "refunded" });
+  ```
+
+- **Deleting a customer?** Cancel their subscription in Stripe first. Payments for
+  a deleted customer add nothing for 30 days, but a renewal after that would make
+  them a new, empty customer with credits.
+- **Personal data:** Stripe's events also hold names and email addresses. We
+  store only ids, amounts and credits. See
+  [GDPR](https://strictledger.com/gdpr#stripe).
+
 ## Reconcile with Stripe
+
+[Connecting Stripe](#connect-stripe) does all of this for you. Do it yourself when
+you need rules of your own, such as other credits for each customer, or take
+payments with another provider.
 
 Three pieces keep your credits in step with Stripe: grant when a payment
 succeeds, take back when it's refunded, and check every night that nothing
@@ -1363,6 +1473,12 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.9
+
+0.10 changes nothing you call. `getCustomerData` also returns `payments`: those in
+your [connected Stripe](#connect-stripe) that added credits. If you connect
+Stripe, upgrade, so that what you show a customer is complete.
 
 ## Upgrading from 0.8
 
@@ -2065,6 +2181,7 @@ The records come type by type, oldest first within the first three:
 | `expiring_credits` | A grant of credits that expire: `bucket_id`, `granted_credits`, `remaining_credits`, `reason` and its times |
 | `item` | An item the tenant owns: `feature`, `item_key`, `credits_paid`, `reservation_id`, `purchased_at` |
 | `request` | A request of the last days, and the answer kept to replay: `idempotency_key`, `endpoint`, `response_status`, `response_body`, `created_at` |
+| `payment` | A payment in your [connected Stripe](#connect-stripe) that added credits: `payment_id`, `ledger_entry_id`, `credits`, `amount` (in the currency's smallest unit), `currency`, `created_at`, and its `refunds`, each with `refund_id`, `amount`, `currency`, `undone`, `credits_taken_back`, `credits_already_spent`, `created_at` |
 
 It costs reads like the exports: one per 100 rows of its `limit`.
 

@@ -373,6 +373,8 @@ export interface CustomerData {
   items: CustomerItem[];
   /** The last days' requests, and the answers kept to replay if they're sent again. */
   requests: CustomerRequest[];
+  /** Payments in your own Stripe that added credits, when you've connected it. */
+  payments: CustomerPayment[];
 }
 
 export interface CustomerCharge {
@@ -413,6 +415,34 @@ export interface CustomerRequest {
   endpoint: string;
   responseStatus: number;
   responseBody: unknown;
+  createdAt: string;
+}
+
+/** A payment in your connected Stripe that added credits. */
+export interface CustomerPayment {
+  /** Stripe's id: a PaymentIntent (`pi_…`), or a subscription's invoice (`in_…`). */
+  paymentId: string;
+  /** The GRANT entry in the ledger. */
+  ledgerEntryId: string;
+  credits: number;
+  /** In the currency's smallest unit, such as cents. Null when it isn't known. */
+  amount: number | null;
+  currency: string | null;
+  refunds: CustomerPaymentRefund[];
+  createdAt: string;
+}
+
+/** A refund of such a payment, or a dispute that withdrew it. */
+export interface CustomerPaymentRefund {
+  /** Stripe's id: `re_…`, or `du_…` for a dispute. */
+  refundId: string;
+  amount: number;
+  currency: string;
+  /** The refund failed or the dispute was won: what it took was given back. */
+  undone: boolean;
+  creditsTakenBack: number;
+  /** Credits it should have taken back that were already spent. */
+  creditsAlreadySpent: number;
   createdAt: string;
 }
 
@@ -1593,6 +1623,23 @@ export class StrictLedgerClient {
           endpoint: str(r.endpoint),
           responseStatus: num(r.response_status),
           responseBody: r.response_body,
+          createdAt: str(r.created_at),
+        })),
+        payments: of("payment").map((r) => ({
+          paymentId: str(r.payment_id),
+          ledgerEntryId: str(r.ledger_entry_id),
+          credits: num(r.credits),
+          amount: typeof r.amount === "number" ? r.amount : null,
+          currency: strOrNull(r.currency),
+          refunds: (Array.isArray(r.refunds) ? r.refunds.filter(isRecord) : []).map((refund) => ({
+            refundId: str(refund.refund_id),
+            amount: num(refund.amount),
+            currency: str(refund.currency),
+            undone: refund.undone === true,
+            creditsTakenBack: num(refund.credits_taken_back),
+            creditsAlreadySpent: num(refund.credits_already_spent),
+            createdAt: str(refund.created_at),
+          })),
           createdAt: str(r.created_at),
         })),
       };
