@@ -1813,8 +1813,9 @@ export class StrictLedgerClient {
       );
     }
 
-    const to = Date.now() - STRIPE_ON_ITS_WAY_MS;
-    const from = Date.now() - days * 86_400_000;
+    const started = Date.now();
+    const to = started - STRIPE_ON_ITS_WAY_MS;
+    const from = started - days * 86_400_000;
     const { events, count, oldest } = await this.#stripeEvents(stripeKey, from, to, signal);
     const result: StripeCheckResult = {
       ok: false,

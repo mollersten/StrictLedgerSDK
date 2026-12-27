@@ -11,13 +11,13 @@
     "entitlements"
   ],
   "license": "MIT",
-  "homepage": "https://github.com/mollersten/TokenLedgerSDK#readme",
+  "homepage": "https://github.com/mollersten/StrictLedgerSDK#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mollersten/TokenLedgerSDK.git"
+    "url": "git+https://github.com/mollersten/StrictLedgerSDK.git"
   },
   "bugs": {
-    "url": "https://github.com/mollersten/TokenLedgerSDK/issues"
+    "url": "https://github.com/mollersten/StrictLedgerSDK/issues"
   },
   "type": "module",
   "main": "./dist/index.js",

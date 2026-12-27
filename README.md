@@ -407,7 +407,7 @@ You can have Claude Code, Cursor, Copilot or another coding assistant add
 StrictLedger to your app. Give it a prompt like this, with your own prices:
 
 ```text
-Add StrictLedger to this app. Read https://github.com/mollersten/TokenLedgerSDK/blob/main/llms.txt first and follow its rules.
+Add StrictLedger to this app. Read https://github.com/mollersten/StrictLedgerSDK/blob/main/llms.txt first and follow its rules.
 New users get 100 credits when they sign up. A report costs 5 credits.
 An email lookup costs 1 credit, charged only once per person.
 ```

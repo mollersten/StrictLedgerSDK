@@ -891,7 +891,7 @@ for everything else (rule 8).
 
 ## Docs
 
-- [README](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md): the full documentation
-- [Raw README](https://raw.githubusercontent.com/mollersten/TokenLedgerSDK/main/README.md): the same, as plain Markdown
-- [HTTP API](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md#http-api-any-language): endpoints for non-JavaScript backends
+- [README](https://github.com/mollersten/StrictLedgerSDK/blob/main/README.md): the full documentation
+- [Raw README](https://raw.githubusercontent.com/mollersten/StrictLedgerSDK/main/README.md): the same, as plain Markdown
+- [HTTP API](https://github.com/mollersten/StrictLedgerSDK/blob/main/README.md#http-api-any-language): endpoints for non-JavaScript backends
 - [npm package](https://www.npmjs.com/package/strictledger-sdk)
