@@ -905,6 +905,10 @@ works the same: put the two fields in the PaymentIntent's metadata.
 - **When something can't be done**, such as a payment without a customer or a
   refund of credits that were already spent, the dashboard lists it and we email
   you, once a day at most.
+- **If we can't be reached,** Stripe keeps trying for up to 3 days. There's no
+  check of ours for payments that were missed even so. For one-off payments, you
+  can run the nightly check [below](#reconcile-with-stripe) next to the
+  connection: both use the PaymentIntent id as the key, so nothing is added twice.
 - **Your plan's limits don't apply:** a payment isn't an action, so a busy hour
   never holds back credits that someone paid for.
 - **The number of credits is what you write.** A quantity, a discount or another
@@ -936,9 +940,9 @@ works the same: put the two fields in the PaymentIntent's metadata.
 
 ## Reconcile with Stripe
 
-[Connecting Stripe](#connect-stripe) does all of this for you. Do it yourself when
-you need rules of your own, such as other credits for each customer, or take
-payments with another provider.
+[Connecting Stripe](#connect-stripe) does the first two of these for you, but not
+the nightly check. Do it yourself when you need rules of your own, such as other
+credits for each customer, or take payments with another provider.
 
 Three pieces keep your credits in step with Stripe: grant when a payment
 succeeds, take back when it's refunded, and check every night that nothing
