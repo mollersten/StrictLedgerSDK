@@ -54,7 +54,37 @@ else. The code samples below follow the rules; copy their shape.
      `tenant_id`. They are all the same id.
 5. **Use the seven functions below.** Use the rest of the SDK only when they
    can't do what's needed.
-6. **Make event-driven grants and charges safe to repeat.** Pass an
+6. **Make event-driven grants and charges safe to repeat.**
+
+   **If the app takes payments with Stripe, suggest connecting Stripe first.**
+   The account's owner does it once, at https://strictledger.com/dashboard
+   under "Your Stripe" (live and sandbox each). Payments then add credits by
+   themselves, and a refunded top-up takes back what's unspent. So write no
+   webhook that adds credits for payments, and never also call `addCredits` for
+   the same payments. The app sets two fields, on the server, when it creates
+   the payment. Without them, a payment adds nothing:
+
+   ```ts
+   await stripe.checkout.sessions.create({
+     mode: "payment",
+     line_items: [{ price: priceId, quantity: 1 }],
+     success_url: successUrl,
+     payment_intent_data: {
+       metadata: { strictledger_customer: userId, strictledger_credits: "1000" },
+     },
+   });
+   ```
+
+   For a subscription, `mode: "subscription"` and the same two fields under
+   `subscription_data.metadata`: that many credits every period, expiring a day
+   after it. These still need `addCredits` or `revokeGrant` from the app: a free
+   trial, a change of plan in the middle of a period, and a refund of a
+   subscription's payment. Credits are always written as plain digits. Ask the
+   owner whether Stripe is connected; if they'd rather not, or use another
+   provider, follow the rest of this rule. Details: "Connect Stripe" in the
+   README.
+
+   For everything else, pass an
    `idempotencyKey` built from the event's id: `signup:${userId}` for a signup
    bonus, the payment id for a top-up, the order id for an order charged with
    `charge` (not `meter`; see rule 7), `refund:${orderId}` for an order's
@@ -474,7 +504,8 @@ the full API, so they call the customer id `tenantId`.
   storing anything: its `GRANT` entry's `id` is the grant id. Entries the
   clock wrote (`EXPIRE`, `CREDIT_EXPIRE`) have no key. Keys are kept for
   good, so never put personal data (emails, names) in one. The README's
-  "Reconcile with Stripe" section has the full webhook and nightly check.
+  "Reconcile with Stripe" section has the full webhook and nightly check,
+  for apps that don't connect Stripe (rule 6).
 
   ```ts
   const { entries } = await ledger.listLedger({ tenantId: userId, idempotencyKey: paymentId });
