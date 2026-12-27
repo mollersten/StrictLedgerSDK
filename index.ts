@@ -16,6 +16,10 @@
  *   getCustomerData(tenantId)                         → everything stored
  *   deleteCustomer(tenantId)                          → { deletedAt, … }
  *
+ * When your Stripe is connected, to find payments that never arrived:
+ *
+ *   checkStripe({ stripeKey })                        → { missing, … }
+ *
  * A test key (`sl_test_…`) reaches the account's test data instead of the
  * real customers: same code, separate balances, never billed.
  *
@@ -444,6 +448,63 @@ export interface CustomerPaymentRefund {
   /** Credits it should have taken back that were already spent. */
   creditsAlreadySpent: number;
   createdAt: string;
+}
+
+export interface CheckStripeOptions {
+  /**
+   * A key of your Stripe that can read events; a restricted key with only that
+   * is best. It's sent to Stripe and to nobody else, StrictLedger included.
+   */
+  stripeKey: string;
+  /** How many days back to look, 1-30. Default 3. */
+  days?: number;
+  /** Also add and take back what's missing. Default false: only say what it is. */
+  fix?: boolean;
+  signal?: AbortSignal;
+}
+
+/** One thing `checkStripe` found. */
+export interface StripeCheckItem {
+  /** The Stripe event (`evt_…`) and its type. */
+  eventId: string;
+  type: string;
+  createdAt: string;
+  /** What's missing, or was done now: credits to add, take back, or give back after a failed refund. */
+  change: "add" | "take_back" | "give_back" | null;
+  /** Why it can't be done, such as `bad_credits`, or why it couldn't be checked. */
+  reason: string | null;
+  /** `pi_…`, or `in_…` for a subscription's invoice. */
+  paymentId: string | null;
+  /** `re_…`, or `du_…` for a dispute. */
+  refundId: string | null;
+  /** Of a payment: its customer and credits. */
+  tenantId: string | null;
+  credits: number | null;
+}
+
+export interface StripeCheckResult {
+  /** Nothing is missing, and nothing needs you. */
+  ok: boolean;
+  /** The time that was looked at. It ends 5 minutes ago: newer events may still be on their way. */
+  from: string;
+  to: string;
+  /** Stripe's events in that time about payments, refunds and disputes. */
+  events: number;
+  /** Of those, how many were handled here before. */
+  handled: number;
+  /** Never arrived here. Always empty with `fix`. */
+  missing: StripeCheckItem[];
+  /** Done now, with `fix`. */
+  fixed: StripeCheckItem[];
+  /** Need you: `reason` says why. */
+  problems: StripeCheckItem[];
+  /** Couldn't be checked right now, for example a busy wallet: run it again. */
+  failed: StripeCheckItem[];
+  /**
+   * Set when your Stripe account's default API version is from before October
+   * 2024: Stripe may then leave refunds of card payments out of its events.
+   */
+  oldStripeVersion: string | null;
 }
 
 export interface DeleteCustomerResult {
@@ -882,6 +943,19 @@ export class StrictLedgerNetworkError extends Error {
   }
 }
 
+/** Stripe refused `checkStripe`'s request, for example because the key can't read events. */
+export class StripeApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(status: number, code: string | null, message: string) {
+    super(`Stripe API ${status}: ${message}`);
+    this.name = "StripeApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The simple functions: options and results
 // ---------------------------------------------------------------------------
@@ -1023,6 +1097,25 @@ export interface ImportCustomersResult {
 /** The `importId` `importCustomers` uses unless given one. */
 const DEFAULT_IMPORT_ID = "strictledger-sdk-import";
 
+const STRIPE_API = "https://api.stripe.com";
+/** The events a connected Stripe sends. */
+const STRIPE_EVENTS = [
+  "payment_intent.succeeded",
+  "checkout.session.completed",
+  "checkout.session.async_payment_succeeded",
+  "invoice.paid",
+  "refund.created",
+  "refund.updated",
+  "refund.failed",
+  "charge.dispute.funds_withdrawn",
+  "charge.dispute.funds_reinstated",
+];
+/** Stripe's API sends `refund.*` for every refund from this version on. */
+const STRIPE_REFUNDS_VERSION = "2024-10-28";
+const STRIPE_EVENTS_PER_CALL = 100;
+/** Younger events may still be on their way here. */
+const STRIPE_ON_ITS_WAY_MS = 5 * 60_000;
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -1055,6 +1148,10 @@ export class StrictLedgerClient {
     const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
     if (!baseUrl) throw new TypeError("StrictLedgerClient: baseUrl is empty; omit it to use the hosted API");
     if (!options.apiKey) throw new TypeError("StrictLedgerClient: apiKey is required");
+    // Two keys mixed up: another service's secret must not be sent here.
+    if (/^[sr]k_/.test(options.apiKey)) {
+      throw new TypeError("StrictLedgerClient: apiKey is a Stripe key; use your StrictLedger key, which starts with sl_");
+    }
     const fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof fetchImpl !== "function") {
       throw new TypeError("StrictLedgerClient: no fetch implementation available; pass options.fetch");
@@ -1682,6 +1779,170 @@ export class StrictLedgerClient {
   }
 
   /**
+   * Find payments, refunds and disputes in your Stripe that never arrived
+   * here, and with `fix` add or take back their credits. For payments with
+   * the fields of the Stripe connection (`strictledger_customer`,
+   * `strictledger_credits`); it works without the connection too.
+   *
+   * Safe to run as often as you like: what was handled before is left alone.
+   * Stripe keeps its events for 30 days, so older payments aren't found.
+   *
+   * It reads the events with your Stripe key, which stays on your machine.
+   * StrictLedger gets only ids, amounts, dates, statuses and the two fields:
+   * of payments with `strictledger_credits`, and of every refund and dispute,
+   * since those don't say what their payment was for.
+   *
+   * @throws StripeApiError when Stripe refuses the key.
+   */
+  async checkStripe(options: CheckStripeOptions): Promise<StripeCheckResult> {
+    const { stripeKey, days = 3, fix = false, signal } = options;
+    // `fetch` puts a header it can't send in its error message: never the key.
+    if (typeof stripeKey !== "string" || !/^[\x21-\x7e]+$/.test(stripeKey)) {
+      throw new TypeError("checkStripe: stripeKey is empty or has spaces or line breaks in it");
+    }
+    if (!/^[sr]k_/.test(stripeKey)) {
+      throw new TypeError("checkStripe: stripeKey isn't a secret or restricted key of Stripe, which starts with sk_ or rk_");
+    }
+    if (!Number.isInteger(days) || days < 1 || days > 30) throw new TypeError("checkStripe: days must be 1-30");
+    const mode = /^[a-z]+_(test|live)_/.exec(stripeKey)?.[1];
+    if (mode !== undefined && (mode === "test") !== this.#testMode) {
+      throw new TypeError(
+        mode === "test"
+          ? "checkStripe: a test or sandbox key of Stripe needs a StrictLedger test key (sl_test_…)"
+          : "checkStripe: a live key of Stripe needs a StrictLedger live key (sl_live_…)",
+      );
+    }
+
+    const to = Date.now() - STRIPE_ON_ITS_WAY_MS;
+    const from = Date.now() - days * 86_400_000;
+    const { events, count, oldest } = await this.#stripeEvents(stripeKey, from, to, signal);
+    const result: StripeCheckResult = {
+      ok: false,
+      from: new Date(from).toISOString(),
+      to: new Date(to).toISOString(),
+      events: count,
+      handled: 0,
+      missing: [],
+      fixed: [],
+      problems: [],
+      failed: [],
+      oldStripeVersion: oldest !== null && oldest < STRIPE_REFUNDS_VERSION ? oldest : null,
+    };
+
+    const found: { item: StripeCheckItem; answer: string }[] = [];
+    for (let i = 0; i < events.length; i += STRIPE_EVENTS_PER_CALL) {
+      for (const [event, raw] of await this.#checkEvents(events.slice(i, i + STRIPE_EVENTS_PER_CALL), fix, signal)) {
+        found.push({ item: toStripeCheckItem(event, raw), answer: str(raw.result) });
+      }
+    }
+    const about = (item: StripeCheckItem): string => JSON.stringify([item.paymentId, item.refundId]);
+    const missed = found.filter(({ answer }) => answer === (fix ? "fixed" : "missing"));
+    const added = new Set(missed.filter(({ item }) => item.change === "add").map(({ item }) => item.paymentId));
+    const now = new Set(missed.map(({ item }) => about(item)));
+
+    // One payment is often two events, and so is one refund: list it once.
+    const listed = new Set<string>();
+    const list = (items: StripeCheckItem[], item: StripeCheckItem): void => {
+      const key = JSON.stringify([item.change, item.reason, about(item)]);
+      if (!listed.has(key)) items.push(item);
+      listed.add(key);
+    };
+    const changes = fix ? result.fixed : result.missing;
+    for (const { item, answer } of found) {
+      if (answer === "handled") {
+        // Not the second event of what was only done now.
+        if (!now.has(about(item))) result.handled++;
+      } else if (answer === "fixed" || answer === "missing") {
+        list(changes, item);
+      } else if (answer === "problem") {
+        // A subscription's checkout can have the fields too: its invoice adds them.
+        if (item.refundId !== null || !added.has(item.paymentId)) list(result.problems, item);
+      } else if (answer === "failed") {
+        list(result.failed, item);
+      } else if (answer === "waiting" && added.has(item.paymentId)) {
+        // Its payment is missing too, or came after it in Stripe's list.
+        list(changes, { ...item, change: "take_back" });
+      }
+    }
+    result.ok = !result.missing.length && !result.problems.length && !result.failed.length;
+    return result;
+  }
+
+  /** Stripe's events of that time, oldest first, without what we don't need. */
+  async #stripeEvents(
+    stripeKey: string,
+    from: number,
+    to: number,
+    signal: AbortSignal | undefined,
+  ): Promise<{ events: Json[]; count: number; oldest: string | null }> {
+    const query = new URLSearchParams({
+      limit: "100",
+      "created[gte]": String(Math.ceil(from / 1000)),
+      "created[lte]": String(Math.floor(to / 1000)),
+    });
+    for (const type of STRIPE_EVENTS) query.append("types[]", type);
+    const events: Json[] = [];
+    let count = 0;
+    let oldest: string | null = null;
+    for (;;) {
+      const page = await this.#stripeGet(`/v1/events?${query}`, stripeKey, signal);
+      // Never "nothing is missing" because of an answer that isn't a list.
+      if (!Array.isArray(page.data)) throw new StrictLedgerNetworkError("checkStripe: Stripe's answer has no list of events");
+      const data = page.data.filter(isRecord);
+      for (const event of data) {
+        count++;
+        const version = strOrNull(event.api_version);
+        if (version !== null && (oldest === null || version < oldest)) oldest = version;
+        const ours = toOurEvent(event);
+        if (ours) events.push(ours);
+      }
+      const last = data[data.length - 1];
+      if (page.has_more !== true || !last) return { events: events.reverse(), count, oldest };
+      query.set("starting_after", str(last.id));
+    }
+  }
+
+  async #stripeGet(path: string, stripeKey: string, signal: AbortSignal | undefined): Promise<Json> {
+    const init = { method: "GET", headers: { accept: "application/json", authorization: `Bearer ${stripeKey}` } };
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      let failure: Error;
+      try {
+        const { response, text } = await this.#exchange(`${STRIPE_API}${path}`, init, 30_000, signal);
+        const body = parseJson(text, response.status);
+        if (response.ok) return body;
+        const error = isRecord(body.error) ? body.error : {};
+        failure = new StripeApiError(response.status, strOrNull(error.code), strOrNull(error.message) ?? "no reason given");
+        if (response.status < 500 && response.status !== 429) throw failure;
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        if (error instanceof StripeApiError) throw error;
+        failure = new StrictLedgerNetworkError("checkStripe: Stripe can't be reached", { cause: error });
+      }
+      if (attempt >= this.#maxRetries) throw failure;
+      await this.#backoff(attempt, signal);
+    }
+  }
+
+  /** Ask StrictLedger about these events, and again about those it couldn't check. */
+  async #checkEvents(events: Json[], fix: boolean, signal: AbortSignal | undefined): Promise<Map<Json, Json>> {
+    const answers = new Map<Json, Json>();
+    let left = events;
+    for (let attempt = 0; ; attempt++) {
+      // No idempotency key: each event is only ever done once.
+      const { body } = await this.#request("POST", "/v1/stripe/events", { events: left, fix }, undefined, signal, [], 60_000);
+      const results = Array.isArray(body.results) ? body.results.filter(isRecord) : [];
+      left.forEach((event, i) => answers.set(event, results[i] ?? { result: "failed", reason: "no_result" }));
+      const failed = left.filter((event) => answers.get(event)?.result === "failed");
+      // As long as it gets further, it isn't stuck.
+      if (failed.length < left.length) attempt = 0;
+      if (!failed.length || attempt >= this.#maxRetries) return answers;
+      left = failed;
+      await this.#backoff(attempt, signal);
+    }
+  }
+
+  /**
    * Reserve credits, run `callback`, then commit what it reports using. If the
    * callback throws, the hold is released and the original error is rethrown.
    *
@@ -2164,28 +2425,10 @@ export class StrictLedgerClient {
 
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
-      const timeout = new AbortController();
-      const timer = setTimeout(() => timeout.abort(new Error("request timed out")), Math.max(timeoutMs, this.#timeoutMs));
-      const onAbort = () => timeout.abort(signal?.reason);
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      // The timeout covers the whole exchange, reading the body included: a
-      // server that sends headers and then stalls must not hang the caller.
       let response: Response;
       let text: string;
       try {
-        response = await this.#fetch(`${this.#baseUrl}${path}`, {
-          method,
-          headers,
-          body,
-          signal: timeout.signal,
-        });
-        if (response.status >= 500 && attempt < this.#maxRetries) {
-          await response.body?.cancel();
-          await this.#backoff(attempt, signal);
-          continue;
-        }
-        text = await response.text();
+        ({ response, text } = await this.#exchange(`${this.#baseUrl}${path}`, { method, headers, body }, timeoutMs, signal));
       } catch (error) {
         if (signal?.aborted) throw signal.reason;
         // Safe to retry even if the server acted on it: the same
@@ -2195,9 +2438,10 @@ export class StrictLedgerClient {
           continue;
         }
         throw new StrictLedgerNetworkError(`StrictLedger request failed: ${method} ${path}`, { cause: error });
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
+      }
+      if (response.status >= 500 && attempt < this.#maxRetries) {
+        await this.#backoff(attempt, signal);
+        continue;
       }
 
       const rateLimit = parseRateLimit(response.headers);
@@ -2205,15 +2449,7 @@ export class StrictLedgerClient {
       const upgrade = parseUpgrade(response.headers);
       this.#upgrade = upgrade;
       this.#noteUpgrade(upgrade);
-      let parsed: unknown = {};
-      if (text) {
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = { error: `http_${response.status}`, message: text.slice(0, 200) };
-        }
-      }
-      const json: Json = isRecord(parsed) ? parsed : {};
+      const json = parseJson(text, response.status);
       if (response.ok || accept.includes(response.status)) {
         return { status: response.status, body: json, upgrade };
       }
@@ -2225,6 +2461,30 @@ export class StrictLedgerClient {
       }
       if (response.status === 402) throw new InsufficientCreditsError(json, upgrade);
       throw new StrictLedgerApiError(response.status, json, retryAfter, rateLimit, upgrade);
+    }
+  }
+
+  /**
+   * One request and its answer. The timeout covers all of it, reading the body
+   * included: a server that sends headers and then stalls must not hang the
+   * caller.
+   */
+  async #exchange(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<{ response: Response; text: string }> {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(new Error("request timed out")), Math.max(timeoutMs, this.#timeoutMs));
+    const onAbort = () => timeout.abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const response = await this.#fetch(url, { ...init, signal: timeout.signal });
+      return { response, text: await response.text() };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -2262,6 +2522,74 @@ function insufficientCredits(denied: ReserveDenied): InsufficientCreditsError {
 
 function isRecord(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** An answer's body: `{}` when it's empty or no object. */
+function parseJson(text: string, status: number): Json {
+  if (!text) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return { error: `http_${status}`, message: text.slice(0, 200) };
+  }
+}
+
+/**
+ * What StrictLedger reads of a Stripe event, and nothing else: no names, no
+ * addresses. `undefined` for a payment that isn't for it.
+ */
+function toOurEvent(event: Json): Json | undefined {
+  const object = isRecord(event.data) && isRecord(event.data.object) ? event.data.object : {};
+  const type = str(event.type);
+  // Ids can be whole objects, in events of old versions.
+  const id = (value: unknown): unknown => (isRecord(value) ? value.id : value);
+  const pick = (names: string[]): Json => Object.fromEntries(names.map((name) => [name, id(object[name])]));
+  const our = (value: unknown): Json => {
+    const { strictledger_customer, strictledger_credits } = isRecord(value) ? value : {};
+    return stripUndefined({ strictledger_customer, strictledger_credits });
+  };
+
+  let kept: Json;
+  let metadata: Json | undefined;
+  if (type === "invoice.paid") {
+    const details = [isRecord(object.parent) ? object.parent.subscription_details : undefined, object.subscription_details];
+    metadata = details.map((d) => our(isRecord(d) ? d.metadata : undefined)).find((m) => m.strictledger_credits) ?? {};
+    const lines = isRecord(object.lines) && Array.isArray(object.lines.data) ? object.lines.data.filter(isRecord) : [];
+    kept = {
+      ...pick(["id", "billing_reason", "total", "currency"]),
+      parent: { subscription_details: { metadata } },
+      lines: { data: lines.map((line) => ({ period: { end: isRecord(line.period) ? line.period.end : undefined } })) },
+    };
+  } else if (type === "payment_intent.succeeded") {
+    metadata = our(object.metadata);
+    kept = { ...pick(["id", "amount", "amount_received", "currency"]), metadata };
+  } else if (type.startsWith("checkout.session.")) {
+    metadata = our(object.metadata);
+    const names = ["id", "mode", "payment_status", "payment_intent", "invoice", "subscription", "amount_total", "currency", "client_reference_id"];
+    kept = { ...pick(names), metadata };
+  } else {
+    // A refund or dispute doesn't say what its payment was for.
+    kept = pick(["id", "status", "payment_intent", "amount", "currency"]);
+  }
+  if (metadata && !metadata.strictledger_credits) return undefined;
+  const { id: eventId, created, livemode } = event;
+  return { id: eventId, type, created, livemode, data: { object: kept } };
+}
+
+function toStripeCheckItem(event: Json, raw: Json): StripeCheckItem {
+  const change = raw.change;
+  return {
+    eventId: str(event.id),
+    type: str(event.type),
+    createdAt: new Date(num(event.created) * 1000).toISOString(),
+    change: change === "add" || change === "take_back" || change === "give_back" ? change : null,
+    reason: strOrNull(raw.reason),
+    paymentId: strOrNull(raw.payment_id),
+    refundId: strOrNull(raw.refund_id),
+    tenantId: strOrNull(raw.tenant_id),
+    credits: typeof raw.credits === "number" ? raw.credits : null,
+  };
 }
 
 function stripUndefined(payload: Json): Json {

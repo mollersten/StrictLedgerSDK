@@ -79,7 +79,10 @@ else. The code samples below follow the rules; copy their shape.
    `subscription_data.metadata`: that many credits every period, expiring a day
    after it. These still need `addCredits` or `revokeGrant` from the app: a free
    trial, a change of plan in the middle of a period, and a refund of a
-   subscription's payment. Credits are always written as plain digits. Ask the
+   subscription's payment. Credits are always written as plain digits. For
+   payments that never arrived, don't write a check of your own: suggest running
+   `npx strictledger-sdk check-stripe` every night (SDK 0.11 or later; see "Find
+   missed payments" in the README). Ask the
    owner whether Stripe is connected; if they'd rather not, or use another
    provider, follow the rest of this rule. Details: "Connect Stripe" in the
    README.
@@ -448,7 +451,7 @@ order.
 | Call | Actions |
 | --- | --- |
 | `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
-| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances`, `getCustomerData`, `deleteCustomer` | 0 |
+| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances`, `getCustomerData`, `deleteCustomer`, `checkStripe` | 0 |
 
 Finishing a charge never counts again, and it's let through even at the
 plan's limit, so a charge that has started completes.

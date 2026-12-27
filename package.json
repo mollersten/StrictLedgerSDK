@@ -1,6 +1,6 @@
 {
   "name": "strictledger-sdk",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Zero-dependency TypeScript client for the StrictLedger credit ledger API",
   "keywords": [
     "strictledger",
@@ -27,6 +27,9 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     }
+  },
+  "bin": {
+    "strictledger-sdk": "dist/cli.js"
   },
   "files": [
     "dist",

@@ -905,18 +905,17 @@ works the same: put the two fields in the PaymentIntent's metadata.
 - **When something can't be done**, such as a payment without a customer or a
   refund of credits that were already spent, the dashboard lists it and we email
   you, once a day at most.
-- **If we can't be reached,** Stripe keeps trying for up to 3 days. There's no
-  check of ours for payments that were missed even so. For one-off payments, you
-  can run the nightly check [below](#reconcile-with-stripe) next to the
-  connection: both use the PaymentIntent id as the key, so nothing is added twice.
+- **If we can't be reached,** Stripe keeps trying for up to 3 days. After that,
+  one command [finds what never arrived](#find-missed-payments).
 - **Your plan's limits don't apply:** a payment isn't an action, so a busy hour
   never holds back credits that someone paid for.
 - **The number of credits is what you write.** A quantity, a discount or another
   currency on the payment page doesn't change it. If a discount makes it free,
   nothing was paid, and nothing is added.
 - **Already adding credits in your own webhook?** Remove that code when you
-  connect. If it uses the PaymentIntent id (`pi_…`) as the idempotency key, as
-  [below](#reconcile-with-stripe), nothing is added twice while you switch, but
+  connect. If its idempotency key is the PaymentIntent id (`pi_…`) for a one-off
+  payment, as [below](#reconcile-with-stripe), and the invoice id (`in_…`) for a
+  subscription's, nothing is added twice while you switch, but
   its `addCredits` throws `idempotency_key_mismatch` when we were first. With
   another key, the credits are added twice.
 - **A free trial, or a new plan in the middle of a period**, adds nothing: use
@@ -938,10 +937,73 @@ works the same: put the two fields in the PaymentIntent's metadata.
   store only ids, amounts and credits. See
   [GDPR](https://strictledger.com/gdpr#stripe).
 
+### Find missed payments
+
+A webhook can be missed: it was turned off for a week, or an event wasn't chosen.
+This command compares your Stripe with your ledger, whatever language your app
+is written in:
+
+```bash
+npx strictledger-sdk check-stripe          # shows what's missing, changes nothing
+npx strictledger-sdk check-stripe --fix    # adds and takes back the credits too
+```
+
+It reads two environment variables:
+
+| Variable | What it is |
+| --- | --- |
+| `STRIPE_API_KEY` | A key of your Stripe that can read events. [Create one](https://dashboard.stripe.com/apikeys) with custom permissions: **Events** on **Read**, and nothing else |
+| `STRICTLEDGER_API_KEY` | Your StrictLedger key: the live key for live payments, the test key for a sandbox |
+
+- **Your Stripe key is only sent to Stripe,** from the computer the command runs
+  on. We get ids, amounts, dates and the two `strictledger_` fields, never a
+  name or an email address.
+- **It finds** payments, subscription invoices, refunds and disputes, by the same
+  rules as the connection. It works without the connection too, for payments with
+  both fields.
+- **It's safe to repeat.** What was handled before is left alone, and nothing it
+  does counts as an action. Do you add the credits for these payments in your own
+  code? Then only use it if that code has Stripe's id as the idempotency key, or
+  they're added twice: the PaymentIntent (`pi_…`) for a one-off payment, the
+  invoice (`in_…`) for a subscription.
+- **It looks 3 days back.** `--days 30` is the most, since Stripe keeps its events
+  for 30 days. The last 5 minutes are left out: those events may still be on
+  their way.
+- **Refunds need a recent Stripe account.** If its default API version is from
+  before `2024-10-28`, Stripe may leave refunds of card payments out of the list.
+  The command tells you when that's so.
+
+**To run it every night,** use anything that can run a command. The exit code is 0
+when all is well, 1 when something is missing or needs you, and 2 when it couldn't
+run. With GitHub Actions, for example, a failed run shows up as failed:
+
+```yaml
+on:
+  schedule:
+    - cron: "17 3 * * *"
+jobs:
+  check-stripe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npx --yes strictledger-sdk@0.11 check-stripe --fix
+        env:
+          STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRICTLEDGER_API_KEY: ${{ secrets.STRICTLEDGER_API_KEY }}
+```
+
+**From your own code:**
+
+```ts
+const result = await ledger.checkStripe({ stripeKey: process.env.STRIPE_API_KEY!, days: 3, fix: false });
+// result.ok, and what it found: result.missing, .fixed, .problems, .failed
+```
+
+It throws `StripeApiError` when Stripe refuses the key.
+
 ## Reconcile with Stripe
 
-[Connecting Stripe](#connect-stripe) does the first two of these for you, but not
-the nightly check. Do it yourself when you need rules of your own, such as other
+[Connecting Stripe](#connect-stripe) does the first two of these for you, and
+[one command](#find-missed-payments) the third. Do it yourself when you need rules of your own, such as other
 credits for each customer, or take payments with another provider.
 
 Three pieces keep your credits in step with Stripe: grant when a payment
@@ -1477,6 +1539,14 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.10
+
+0.11 changes nothing you call. New: `checkStripe`, and `npx strictledger-sdk
+check-stripe`, which [find payments that never arrived](#find-missed-payments).
+The client now refuses a Stripe key (`sk_…`, `rk_…`) as its `apiKey`, so that one
+is never sent to us by mistake. If your tests use a made-up key, start it with
+`sl_test_`.
 
 ## Upgrading from 0.9
 

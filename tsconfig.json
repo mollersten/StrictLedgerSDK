@@ -8,9 +8,10 @@
     "exactOptionalPropertyTypes": false,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
+    "rewriteRelativeImportExtensions": true,
     "declaration": true,
     "outDir": "dist",
     "skipLibCheck": true
   },
-  "files": ["index.ts"]
+  "files": ["index.ts", "cli.ts"]
 }
