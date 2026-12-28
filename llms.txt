@@ -333,6 +333,9 @@ optional. Credits are whole numbers, and every amount passed in must be a
 positive whole number (`use` and imported `credits` also take 0). A balance
 never goes below 0.
 
+`charge`, `meter` and `chargeOnce` also take `{ spender }`: which user, project
+or AI agent the charge is for, when the app limits those (see "Spending limits").
+
 `charge`, `meter` and `chargeOnce` take `{ feature }`, a label for what the
 charge was for that shows in the customer's ledger. For `chargeOnce` the
 feature is also part of the item: the same `itemKey` under another feature is
@@ -451,7 +454,7 @@ order.
 | Call | Actions |
 | --- | --- |
 | `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
-| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances`, `getCustomerData`, `deleteCustomer`, `checkStripe` | 0 |
+| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances`, `getCustomerData`, `deleteCustomer`, `checkStripe`, `setLimits`, `getSpending` | 0 |
 
 Finishing a charge never counts again, and it's let through even at the
 plan's limit, so a charge that has started completes.
@@ -461,6 +464,33 @@ plan's limit, so a charge that has started completes.
 Use these only when the user asks for what they do (rule 12). They're in
 the full API, so they call the customer id `tenantId`.
 
+- **Spending limits** (SDK 0.12 or later), when several users, projects or AI
+  agents spend from one customer's balance and each needs a limit of its own:
+  - `setLimits(customerId, spender, { day?, week?, month?, total? })` in
+    credits, UTC calendar periods. It replaces all limits of that spender; `{}`
+    takes them away. `spender` is a name the app chooses, a kind and an id:
+    `user:${userId}`, `project:${id}`, `run:${id}`. Use ids, never names or email
+    addresses. Limits on `user:*` hold for every `user:…` without its own.
+  - Name the spender on **every** charge:
+    `charge(customerId, 5, { spender: `user:${userId}` })`, and the same option
+    on `meter`, `chargeOnce` and `withCreditHold`. A charge without it isn't
+    limited. Take the user's id from the server's own authentication (rule 4),
+    never from the request. Up to 5 at once, as an array; each needs room.
+  - Over the limit they throw `SpendingLimitError` (`spender`, `period`, `limit`,
+    `used`, `resetsAt`), nothing is taken, and `meter`'s work doesn't start.
+    It's not an `InsufficientCreditsError`: answer with 403 and "you've reached
+    your limit", not with a "buy credits" prompt.
+  - `getSpending(customerId, { kind?, spender? })` **returns**
+    `{ spenders: [{ spender, limits, limitsFrom, used: { day, week, month, total } }], resetsAt }`,
+    for an admin page. Limits on `user:*` are in the list too: show them as the
+    default, not as a person. Only the customer's own admins may set limits:
+    check that on the server.
+  - A customer exists from their first credits or payment on. Before that,
+    `setLimits` throws `wallet_not_found`.
+  - For a cap on every run of an agent, set `{ total: 50 }` once on `run:*` and
+    charge with `run:${id}`. Don't set limits for each run: an account can add
+    limits for 100,000 new names a day.
+  - A limit is a ceiling, not a reserved share: the balance can run out first.
 - **Take back credits whose payment was refunded:**
   `revokeGrant(customerId, grantId, { credits?, reason?, idempotencyKey? })`.
   `grantId` is the `ledgerEntryId` that `ledger.grant({ tenantId, amount })`

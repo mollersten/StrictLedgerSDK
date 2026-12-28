@@ -11,6 +11,12 @@
  *   importCustomers(customers)                        → { imported, failed, … }
  *   refund(tenantId, chargeId)                        → new balance
  *
+ * To cap what one user, project or AI agent may use of a customer's balance:
+ *
+ *   setLimits(tenantId, "user:7", { month: 200 })     → what it may use, and has used
+ *   charge(tenantId, credits, { spender: "user:7" })  → throws SpendingLimitError at the limit
+ *   getSpending(tenantId)                             → every spender's limits and usage
+ *
  * When a customer asks what is stored about them, or to be deleted:
  *
  *   getCustomerData(tenantId)                         → everything stored
@@ -155,6 +161,12 @@ export interface ReserveParams {
    * when you give them a key.
    */
   retryEndedHold?: boolean;
+  /**
+   * Who this is for: a user, project or AI agent, by a name of your own such as
+   * `user:7`. Up to 5. Each needs room under its limits (see `setLimits`). Use
+   * ids, not names or email addresses.
+   */
+  spender?: string | string[];
 }
 
 export interface CommitParams {
@@ -198,9 +210,12 @@ export interface ReserveAllowed {
 
 export interface ReserveDenied {
   allowed: false;
-  error: "insufficient_credits";
+  /** `spending_limit_reached` only when you named a `spender`: more credits wouldn't help. */
+  error: "insufficient_credits" | "spending_limit_reached";
   availableCredits: number;
   requestedCredits: number;
+  /** The limit that stopped it, with `spending_limit_reached`. */
+  spendingLimit?: SpendingLimitReached;
   /** The upgrade notice that came with the refusal, if any. */
   upgrade?: UpgradeNotice;
 }
@@ -379,6 +394,8 @@ export interface CustomerData {
   requests: CustomerRequest[];
   /** Payments in your own Stripe that added credits, when you've connected it. */
   payments: CustomerPayment[];
+  /** Everyone their charges named as a `spender`, or who has limits. */
+  spenders: CustomerSpender[];
 }
 
 export interface CustomerCharge {
@@ -391,6 +408,8 @@ export interface CustomerCharge {
   chargedCredits: number | null;
   refundedCredits: number;
   metadata: Metadata;
+  /** Who it was for, when you said so. */
+  spenders: string[];
   expiresAt: string;
   createdAt: string;
   updatedAt: string;
@@ -448,6 +467,53 @@ export interface CustomerPaymentRefund {
   /** Credits it should have taken back that were already spent. */
   creditsAlreadySpent: number;
   createdAt: string;
+}
+
+/** A customer's spender, with what it used on each UTC day. */
+export interface CustomerSpender {
+  spender: string;
+  limits: SpendingLimits;
+  days: { day: string; credits: number }[];
+  createdAt: string;
+}
+
+/**
+ * The most credits a spender may use. A period that is left out, or null, has
+ * no limit; 0 allows nothing. All periods are calendar periods in UTC, and
+ * weeks begin on Monday. `total` never starts over.
+ */
+export interface SpendingLimits {
+  day?: number | null;
+  week?: number | null;
+  month?: number | null;
+  total?: number | null;
+}
+
+/** What a spender may use, and has used. */
+export interface SpenderUsage {
+  spender: string;
+  limits: { day: number | null; week: number | null; month: number | null; total: number | null };
+  /** The name the limits were set on: its own, its kind's (`user:*`), or null when it has none. */
+  limitsFrom: string | null;
+  /** Credits used and held right now, less what was refunded. */
+  used: { day: number; week: number; month: number; total: number };
+}
+
+export interface Spending {
+  spenders: SpenderUsage[];
+  /** When today, this week and this month end. */
+  resetsAt: { day: string; week: string; month: string };
+}
+
+/** The limit that stopped a charge. */
+export interface SpendingLimitReached {
+  spender: string;
+  period: "day" | "week" | "month" | "total";
+  limit: number;
+  used: number;
+  requestedCredits: number;
+  /** When the period starts over. Null for `total`, which never does. */
+  resetsAt: string | null;
 }
 
 export interface CheckStripeOptions {
@@ -589,6 +655,12 @@ export interface ChargeOnceOptions {
   waitMs?: number;
   /** Reason recorded when the hold is released because the callback threw. */
   releaseReason?: string;
+  /**
+   * Who this is for: a user, project or AI agent, by a name of your own such as
+   * `user:7`. Up to 5. Each needs room under its limits (see `setLimits`). Use
+   * ids, not names or email addresses.
+   */
+  spender?: string | string[];
 }
 
 export interface ChargeOnceItem {
@@ -935,6 +1007,32 @@ export class InsufficientCreditsError extends StrictLedgerApiError {
   }
 }
 
+/**
+ * Someone the charge named as its `spender` has no room left under a limit
+ * (see `setLimits`). Nothing is taken. Buying credits doesn't help: raise the
+ * limit, or wait until `resetsAt`.
+ */
+export class SpendingLimitError extends StrictLedgerApiError implements SpendingLimitReached {
+  readonly spender: string;
+  readonly period: "day" | "week" | "month" | "total";
+  readonly limit: number;
+  readonly used: number;
+  readonly requestedCredits: number;
+  readonly resetsAt: string | null;
+
+  constructor(body: unknown, upgrade?: UpgradeNotice) {
+    super(403, body, undefined, undefined, upgrade);
+    this.name = "SpendingLimitError";
+    const reached = toLimitReached(isRecord(body) ? body : {});
+    this.spender = reached.spender;
+    this.period = reached.period;
+    this.limit = reached.limit;
+    this.used = reached.used;
+    this.requestedCredits = reached.requestedCredits;
+    this.resetsAt = reached.resetsAt;
+  }
+}
+
 /** The request never produced an HTTP response (after all retries). */
 export class StrictLedgerNetworkError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -1029,6 +1127,12 @@ export interface ChargeOptions {
    * halfway) the same key can be used to try again.
    */
   idempotencyKey?: string;
+  /**
+   * Who this is for: a user, project or AI agent, by a name of your own such as
+   * `user:7`. Up to 5. Each needs room under its limits (see `setLimits`). Use
+   * ids, not names or email addresses.
+   */
+  spender?: string | string[];
 }
 
 export interface MeterOptions {
@@ -1045,6 +1149,12 @@ export interface MeterOptions {
    * `CreditHoldOptions.idempotencyKey`. Usually best left out.
    */
   idempotencyKey?: string;
+  /**
+   * Who this is for: a user, project or AI agent, by a name of your own such as
+   * `user:7`. Up to 5. Each needs room under its limits (see `setLimits`). Use
+   * ids, not names or email addresses.
+   */
+  spender?: string | string[];
 }
 
 export interface SimpleChargeOnceOptions {
@@ -1056,6 +1166,12 @@ export interface SimpleChargeOnceOptions {
   /** How long to wait while another request charges the same item. Default 10 000 ms. */
   waitMs?: number;
   releaseReason?: string;
+  /**
+   * Who this is for: a user, project or AI agent, by a name of your own such as
+   * `user:7`. Up to 5. Each needs room under its limits (see `setLimits`). Use
+   * ids, not names or email addresses.
+   */
+  spender?: string | string[];
 }
 
 /** One customer for `importCustomers`. */
@@ -1225,12 +1341,12 @@ export class StrictLedgerClient {
     if (!Number.isSafeInteger(credits) || credits <= 0) {
       throw new TypeError(`charge: credits must be a positive whole number, got ${String(credits)}`);
     }
-    const { feature, metadata, idempotencyKey } = options;
+    const { feature, metadata, idempotencyKey, spender } = options;
     const hold = await this.reserve(
-      { tenantId, feature, estimateCredits: credits, retryEndedHold: idempotencyKey === undefined ? undefined : true },
+      { tenantId, feature, estimateCredits: credits, spender, retryEndedHold: idempotencyKey === undefined ? undefined : true },
       { idempotencyKey: idempotencyKey === undefined ? undefined : `${idempotencyKey}:reserve` },
     );
-    if (!hold.allowed) throw insufficientCredits(hold);
+    if (!hold.allowed) throw denied(hold);
     const commit = await this.commit(
       { tenantId, reservationId: hold.reservationId, actualCreditsUsed: credits, metadata },
       { idempotencyKey: `${hold.reservationId}:commit` },
@@ -1364,9 +1480,9 @@ export class StrictLedgerClient {
       }
       used = (used ?? 0) + credits;
     };
-    const { feature, ttlSeconds, metadata, idempotencyKey } = options;
+    const { feature, ttlSeconds, metadata, idempotencyKey, spender } = options;
     const { result } = await this.withCreditHold<T>(
-      { tenantId, feature, estimateCredits: maxCredits, ttlSeconds, metadata, idempotencyKey },
+      { tenantId, feature, estimateCredits: maxCredits, ttlSeconds, metadata, idempotencyKey, spender },
       async (hold) => {
         const result = await work(use, hold);
         return { cost: used ?? maxCredits, result };
@@ -1472,18 +1588,22 @@ export class StrictLedgerClient {
         estimate_credits: params.estimateCredits,
         ttl_seconds: params.ttlSeconds,
         metadata: params.metadata ?? {},
+        spenders: toSpenders(params.spender),
         // Only when on, so a server that predates it still takes the rest.
         retry_ended_hold: params.retryEndedHold || undefined,
       },
       options,
-      [402],
+      [402, 403],
     );
-    if (status === 402) {
+    // Any other 403 (a suspended account, say) is an error, as always.
+    if (status === 403 && body.error !== "spending_limit_reached") throw new StrictLedgerApiError(status, body, undefined, undefined, upgrade);
+    if (status === 402 || status === 403) {
       return {
         allowed: false,
-        error: "insufficient_credits",
+        error: status === 402 ? "insufficient_credits" : "spending_limit_reached",
         availableCredits: num(body.available_credits),
         requestedCredits: num(body.requested_credits),
+        ...(status === 403 ? { spendingLimit: toLimitReached(body) } : {}),
         ...(upgrade ? { upgrade } : {}),
       };
     }
@@ -1696,9 +1816,16 @@ export class StrictLedgerClient {
           chargedCredits: typeof r.charged_credits === "number" ? r.charged_credits : null,
           refundedCredits: num(r.refunded_credits),
           metadata: isRecord(r.metadata) ? r.metadata : {},
+          spenders: Array.isArray(r.spenders) ? r.spenders.map(str) : [],
           expiresAt: str(r.expires_at),
           createdAt: str(r.created_at),
           updatedAt: str(r.updated_at),
+        })),
+        spenders: of("spender").map((r) => ({
+          spender: str(r.spender),
+          limits: toLimits(r.limits),
+          days: (Array.isArray(r.days) ? r.days.filter(isRecord) : []).map((d) => ({ day: str(d.day), credits: num(d.credits) })),
+          createdAt: str(r.created_at),
         })),
         expiringCreditGrants: of("expiring_credits").map((r) => ({
           bucketId: str(r.bucket_id),
@@ -1776,6 +1903,74 @@ export class StrictLedgerClient {
       deletedAt: str(body.deleted_at),
       idBlockedUntil: str(body.id_blocked_until),
     };
+  }
+
+  /**
+   * Set how much of a customer's balance one user, project or AI agent may
+   * use, by the name your charges give as their `spender`. Replaces all limits
+   * it had; `{}` takes them away. They hold from the next charge on, and what
+   * it used before counts.
+   *
+   * Limits on `user:*` hold for every `user:…` that has none of its own.
+   *
+   * A limit is a ceiling, not a reserved share: the customer's balance still
+   * has to cover the charge. It stops new work, never what is already done, so
+   * work that uses more than its hold can pass it.
+   *
+   * A customer exists from their first credits or payment on, so set limits
+   * after that. It doesn't count as an action. An account can set limits for
+   * 100,000 new names a day; for many short-lived ones, such as runs of an
+   * agent, set them once on `run:*`.
+   *
+   * @throws StrictLedgerApiError `wallet_not_found` (404) for a customer who has
+   *   never been given credits.
+   */
+  async setLimits(
+    tenantId: string,
+    spender: string,
+    limits: SpendingLimits,
+    options: Pick<RequestOptions, "signal"> = {},
+  ): Promise<SpenderUsage> {
+    if (!tenantId) throw new TypeError("setLimits: tenantId is empty");
+    for (const [period, limit] of Object.entries(limits)) {
+      if (limit !== null && limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+        throw new TypeError(`setLimits: ${period} must be a whole number of credits, 0 or more, or null, got ${String(limit)}`);
+      }
+    }
+    const path = `/v1/tenants/${encodeURIComponent(tenantId)}/limits`;
+    const { body } = await this.#request("PUT", path, stripUndefined({ ...limits, spender }), undefined, options.signal, []);
+    return toSpenderUsage(body);
+  }
+
+  /**
+   * Everyone a customer's charges named as a `spender`, or who has limits:
+   * what each may use, and has used today, this week, this month and in total.
+   * In order of their names. Limits for a kind (`user:*`) are in the list too,
+   * as a spender that never uses anything.
+   *
+   * With `kind: "user"` only the `user:…` ones and `user:*`. With `spender` only
+   * that one, also before its first charge; the two can't be combined.
+   */
+  async getSpending(
+    tenantId: string,
+    options: { spender?: string; kind?: string } & Pick<RequestOptions, "signal"> = {},
+  ): Promise<Spending> {
+    if (!tenantId) throw new TypeError("getSpending: tenantId is empty");
+    const { spender, kind, signal } = options;
+    const path = `/v1/tenants/${encodeURIComponent(tenantId)}/spending`;
+    const spenders: SpenderUsage[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const query = queryString({ spender, kind, cursor, limit: 1000 });
+      const { body } = await this.#request("GET", `${path}${query}`, undefined, undefined, signal, []);
+      if (Array.isArray(body.spenders)) spenders.push(...body.spenders.filter(isRecord).map(toSpenderUsage));
+      if (body.has_more === true && typeof body.next_cursor === "string") {
+        cursor = body.next_cursor;
+        continue;
+      }
+      const resets = isRecord(body.resets_at) ? body.resets_at : {};
+      return { spenders, resetsAt: { day: str(resets.day), week: str(resets.week), month: str(resets.month) } };
+    }
   }
 
   /**
@@ -1968,7 +2163,7 @@ export class StrictLedgerClient {
       { ...reserveParams, retryEndedHold: idempotencyKey ? true : undefined },
       { idempotencyKey: idempotencyKey ? `${idempotencyKey}:reserve` : undefined },
     );
-    if (!reservation.allowed) throw insufficientCredits(reservation);
+    if (!reservation.allowed) throw denied(reservation);
 
     const { reservationId } = reservation;
     const expiresAt = new Date(reservation.expiresAt);
@@ -2378,6 +2573,7 @@ export class StrictLedgerClient {
       ttl_seconds: options.ttlSeconds,
       metadata: options.metadata ?? {},
       item_key: options.itemKey,
+      spenders: toSpenders(options.spender),
     };
     for (let attempt = 0; ; attempt++) {
       try {
@@ -2411,7 +2607,7 @@ export class StrictLedgerClient {
   }
 
   async #request(
-    method: "GET" | "POST" | "PATCH" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     payload: Json | undefined,
     idempotencyKey: string | undefined,
@@ -2461,6 +2657,7 @@ export class StrictLedgerClient {
         continue;
       }
       if (response.status === 402) throw new InsufficientCreditsError(json, upgrade);
+      if (json.error === "spending_limit_reached") throw new SpendingLimitError(json, upgrade);
       throw new StrictLedgerApiError(response.status, json, retryAfter, rateLimit, upgrade);
     }
   }
@@ -2512,13 +2709,53 @@ export class StrictLedgerClient {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function insufficientCredits(denied: ReserveDenied): InsufficientCreditsError {
+/** The error for a hold that was refused. */
+function denied(hold: ReserveDenied): InsufficientCreditsError | SpendingLimitError {
+  const credits = { available_credits: hold.availableCredits, requested_credits: hold.requestedCredits };
+  const reached = hold.spendingLimit;
+  if (reached) {
+    const { spender, period, limit, used, resetsAt } = reached;
+    const message = `'${spender}' has used ${used} of its limit of ${limit} credits (${period}), and this needs ${hold.requestedCredits}`;
+    return new SpendingLimitError({ error: hold.error, message, spender, period, limit, used, resets_at: resetsAt, ...credits }, hold.upgrade);
+  }
   return new InsufficientCreditsError({
-    error: denied.error,
-    message: `tenant has ${denied.availableCredits} credits, ${denied.requestedCredits} requested`,
-    available_credits: denied.availableCredits,
-    requested_credits: denied.requestedCredits,
-  }, denied.upgrade);
+    error: hold.error,
+    message: `tenant has ${hold.availableCredits} credits, ${hold.requestedCredits} requested`,
+    ...credits,
+  }, hold.upgrade);
+}
+
+/** The names to send, or nothing for a charge that names nobody. */
+function toSpenders(spender: string | string[] | undefined): string[] | undefined {
+  const names = typeof spender === "string" ? [spender] : spender;
+  return names?.length ? names : undefined;
+}
+
+function toLimitReached(body: Json): SpendingLimitReached {
+  return {
+    spender: str(body.spender),
+    period: str(body.period) as SpendingLimitReached["period"],
+    limit: num(body.limit),
+    used: num(body.used),
+    requestedCredits: num(body.requested_credits),
+    resetsAt: strOrNull(body.resets_at),
+  };
+}
+
+function toLimits(value: unknown): SpenderUsage["limits"] {
+  const raw = isRecord(value) ? value : {};
+  const limit = (period: string): number | null => (typeof raw[period] === "number" ? raw[period] : null);
+  return { day: limit("day"), week: limit("week"), month: limit("month"), total: limit("total") };
+}
+
+function toSpenderUsage(raw: Json): SpenderUsage {
+  const used = isRecord(raw.used) ? raw.used : {};
+  return {
+    spender: str(raw.spender),
+    limits: toLimits(raw.limits),
+    limitsFrom: strOrNull(raw.limits_from),
+    used: { day: num(used.day), week: num(used.week), month: num(used.month), total: num(used.total) },
+  };
 }
 
 function isRecord(value: unknown): value is Json {

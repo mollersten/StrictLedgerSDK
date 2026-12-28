@@ -41,6 +41,7 @@ process crashes.
 - [Meter work: hold, then charge](#meter-work-hold-then-charge)
 - [Charge once per item](#charge-once-per-item)
 - [Check a balance](#check-a-balance)
+- [Spending limits](#spending-limits) for one user, project or AI agent
 - [Take back a grant](#take-back-a-grant)
 - [Export the ledger and balances](#export-the-ledger-and-balances)
 - [Show or delete a customer's data](#show-or-delete-a-customers-data)
@@ -53,6 +54,8 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.11](#upgrading-from-011)
+- [Upgrading from 0.10](#upgrading-from-010)
 - [Upgrading from 0.9](#upgrading-from-09)
 - [Upgrading from 0.8](#upgrading-from-08)
 - [Upgrading from 0.7](#upgrading-from-07)
@@ -184,8 +187,9 @@ charged.
   with the same key charges nothing more. If the first call charged nothing
   (too few credits, or a crash halfway), calling again with the same key
   tries again.
-- `metadata`: stored on the ledger entry, such as `{ team: "sales" }` (see
-  [Usage per team](#usage-per-team)).
+- `metadata`: stored on the ledger entry.
+- `spender`: which user, project or AI agent the charge is for, such as
+  `"user:7"`. See [Spending limits](#spending-limits).
 
 ### `getBalance`
 
@@ -232,7 +236,7 @@ const report = await ledger.meter("cus_123", 50, async (use) => {
 - `ttlSeconds`: how long the work may take; the default is 60. If it takes
   longer, nothing is charged and `meter` throws, so set this above your
   slowest run.
-- `feature`, `metadata`: stored with the charge, as for `charge`.
+- `feature`, `metadata`, `spender`: stored with the charge, as for `charge`.
 - `idempotencyKey`: usually best left out. The same key charges once, but
   `work` runs on every call. A repeat after a successful charge runs it again
   and charges nothing more (or throws `idempotency_key_mismatch` if it
@@ -656,6 +660,95 @@ wallet.creditBuckets;     // expiring credits per grant, soonest first
 wallet.recentLedger;      // the 20 most recent ledger entries
 ```
 
+## Spending limits
+
+A company buys credits, and its people, projects and AI agents all spend from
+the same balance. Give each of them a limit, so that one can't use it all:
+
+```ts
+// The CEO has no limit. Two employees may use 200 credits a month each.
+await ledger.setLimits("company_b", "user:7", { month: 200 });
+await ledger.setLimits("company_b", "user:8", { month: 200 });
+
+// Say who a charge is for. The same with meter, chargeOnce and withCreditHold.
+await ledger.charge("company_b", 5, { spender: "user:7" });
+```
+
+When there's no room left, the call throws `SpendingLimitError`. Nothing is
+taken, and with `meter` the work doesn't start:
+
+```ts
+import { SpendingLimitError } from "strictledger-sdk";
+
+try {
+  await ledger.charge("company_b", 5, { spender: "user:7" });
+} catch (error) {
+  if (error instanceof SpendingLimitError) {
+    // error.spender, .period ("month"), .limit, .used, and .resetsAt
+    // Don't show "buy credits": it wouldn't help them.
+  } else {
+    throw error;
+  }
+}
+```
+
+**`setLimits(customerId, spender, limits)`** replaces all limits of that
+spender. `{}` takes them away.
+
+| Limit | Starts over |
+| --- | --- |
+| `day` | At midnight |
+| `week` | On Monday at midnight |
+| `month` | On the 1st at midnight |
+| `total` | Never. It suits one run of an AI agent |
+
+All times are UTC. Set as many of the four as you like, and `0` allows nothing.
+
+**`getSpending(customerId)`** returns what everyone may use and has used, for
+the page where a company's admin sees and changes it:
+
+```ts
+const { spenders, resetsAt } = await ledger.getSpending("company_b", { kind: "user" });
+// [{ spender: "user:7", limits: { day: null, week: null, month: 200, total: null },
+//    limitsFrom: "user:7", used: { day: 5, week: 5, month: 45, total: 310 } }, …]
+```
+
+Without `kind` you get everyone, and with `spender: "user:7"` only that one. If
+you've set limits on `user:*`, it's in the list too, with nothing used.
+
+- **Names are yours to choose.** A kind, a colon and an id, such as `user:7`,
+  `project:12` or `agent:support`, works best. Use ids, not people's names or
+  email addresses.
+- **A limit for everyone:** limits on `user:*` hold for each `user:…` that has
+  none of its own. A single limit of its own replaces all of them.
+- **A cap for every run of an agent:** set `{ total: 50 }` once on `run:*`, and
+  give each run a name of its own, such as `run:812`. No run can then use more
+  than 50 credits.
+- **Several at once:** `spender: ["user:7", "project:12"]`, up to 5. Each of
+  them needs room.
+- **It holds with many requests at the same moment.** Credits count from when
+  they're held, before the work starts, and a customer's charges are taken one at
+  a time. When the work turns out cheaper, the rest is room again.
+- **A limit is a ceiling, not a reserved share.** The company's balance still
+  has to cover the charge. If others have used it all, a charge under the limit
+  throws `InsufficientCreditsError`.
+- **It stops new work, never work that's done.** If work uses more than its
+  hold, the rest is charged as always, and that can go past the limit.
+- **Credits come first.** A customer exists from their first credits or payment
+  on. Before that, `setLimits` throws `wallet_not_found`.
+- **Many names:** an account can set limits for 100,000 new names a day. After
+  that, the client waits and tries again, and then throws `rate_limited`.
+  Changing limits that exist is never held back by it.
+- **What was used before counts.** Set a limit in the middle of a month, and
+  this month's charges that named the spender are included.
+- **A refund gives the room back,** in the day, week and month of the charge.
+- **Name the spender on every charge.** A charge without one isn't limited, and
+  isn't counted for anyone.
+- **An item they already own** (`chargeOnce`) costs nothing, so no limit stops it.
+- **Speed:** naming spenders adds one lookup to the hold. In a local test at full
+  load, a charge with two of them took 0.8 ms longer (4.3 instead of 3.5 ms).
+- **Free of charge:** on every plan, and neither call counts as an action.
+
 ## Take back a grant
 
 When the payment that bought credits is refunded or disputed, take back what
@@ -747,16 +840,18 @@ for await (const page of ledger.exportLedger({ cursor })) {
 
 ### Usage per team
 
-When a customer asks which of its teams used the credits, say who each charge
-is for in `metadata`. It works the same with `charge`, `meter`, `chargeOnce`
-and `withCreditHold`:
+When a customer asks which of its teams used the credits, name the team as the
+charge's [`spender`](#spending-limits):
 
 ```ts
-await ledger.charge("cus_123", 5, { metadata: { team: "sales" } });
+await ledger.charge("cus_123", 5, { spender: "team:sales" });
+
+const { spenders } = await ledger.getSpending("cus_123", { kind: "team" });
+// each team's credits today, this week, this month and in total
 ```
 
-Then add up the entries that charge for work. What you gave is under
-`metadata`, inside the entry's own `metadata`:
+For another period, such as last month, add up the entries that charge for work.
+Each has the names in `metadata.spenders`:
 
 ```ts
 const used = new Map<string, number>();
@@ -764,7 +859,8 @@ for await (const page of ledger.exportLedger({ tenantId: "cus_123" })) {
   for (const entry of page.entries) {
     // OVERAGE_DEDUCT: what the work used beyond its hold
     if (entry.entryType !== "COMMIT" && entry.entryType !== "OVERAGE_DEDUCT") continue;
-    const { team = "unknown" } = (entry.metadata.metadata ?? {}) as { team?: string };
+    const names = (entry.metadata.spenders ?? []) as string[];
+    const team = names.find((name) => name.startsWith("team:")) ?? "unknown";
     used.set(team, (used.get(team) ?? 0) - entry.deltaAvailable - entry.deltaReserved);
   }
 }
@@ -773,9 +869,9 @@ for await (const page of ledger.exportLedger({ tenantId: "cus_123" })) {
 - **One month:** compare each entry's `createdAt` with the start and the end
   of the month.
 - **Refunds** are entries of their own (`REFUND`), with the same
-  `reservationId` as the charge they give back.
-- **Personal data:** a team is enough for most statements. If you save a
-  person's id, the entry is about that person.
+  `reservationId` and `spenders` as the charge they give back.
+- **Charges from before 0.12** name nobody. If you put a team in their
+  `metadata`, it's in the entry's `metadata.metadata`.
 
 ### Every customer's balance
 
@@ -807,8 +903,9 @@ await ledger.deleteCustomer("cus_123"); // for good
 
 - **`getCustomerData`** returns everything: balances, every ledger entry,
   every charge and hold, credits that expire, the items they own, the requests
-  of the last days with their stored answers, and their payments in your
-  [connected Stripe](#connect-stripe).
+  of the last days with their stored answers, their payments in your
+  [connected Stripe](#connect-stripe), and their
+  [spenders](#spending-limits) with what each used per day.
 - **`deleteCustomer`** deletes all of that at once. **It can't be undone.**
   Credits they have left are lost, so refund them first if you owe them
   that, and save what your bookkeeping has to keep.
@@ -1268,11 +1365,13 @@ billing period after the owner declined an upgrade.
 | Class | Thrown when | Useful fields |
 | --- | --- | --- |
 | `InsufficientCreditsError` | The tenant can't cover the credits (HTTP 402). Extends `StrictLedgerApiError`, so test for it first. | `availableCredits`, `upgrade` |
+| `SpendingLimitError` | Someone named as the charge's `spender` has no room under a [limit](#spending-limits) (HTTP 403). Extends `StrictLedgerApiError` too. | `spender`, `period`, `limit`, `used`, `requestedCredits`, `resetsAt` |
 | `StrictLedgerApiError` | The API answered with an error status. | `status`, `code`, `body`, `retryAfterSeconds`, `rateLimit`, `upgrade` |
 | `StrictLedgerNetworkError` | No HTTP response arrived, after all retries. | `cause` |
 
 `reserve` is the exception: it resolves with `{ allowed: false }` instead of
-throwing `InsufficientCreditsError`.
+throwing `InsufficientCreditsError` or `SpendingLimitError`. Its `error` says
+which one, and `spendingLimit` has the details.
 
 ```ts
 import { InsufficientCreditsError, StrictLedgerApiError } from "strictledger-sdk";
@@ -1297,7 +1396,7 @@ Common codes on `StrictLedgerApiError`:
 | --- | --- |
 | 400 | A request the server refuses before acting: `invalid_request` (unknown field or wrong type), `invalid_json`, `missing_idempotency_key`, or `invalid_<field>` such as `invalid_amount` |
 | 401 | `missing_api_key`, `invalid_api_key` |
-| 403 | `account_suspended`, `tenant_limit_reached` |
+| 403 | `account_suspended`, `tenant_limit_reached`, `spending_limit_reached` |
 | 404 | `wallet_not_found` (the tenant has never been granted credits, or was deleted), `reservation_not_found`, `grant_not_found` |
 | 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending`, `charge_not_refundable` |
 | 410 | `tenant_deleted`: a grant or an import for a customer you deleted in the last 30 days. Don't retry it |
@@ -1539,6 +1638,17 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.11
+
+0.12 changes nothing you call. New: [spending limits](#spending-limits), with
+`setLimits`, `getSpending`, the option `spender` on every way to charge, and
+`SpendingLimitError`. `getCustomerData` also returns `spenders`, so upgrade
+before you use limits, to show a customer everything that's stored.
+
+If you use TypeScript: a refusal from `reserve` can now also have the `error`
+`"spending_limit_reached"`, but only when you name a `spender`. And if your tests
+make up a `CustomerData` or a `CustomerCharge`, give it `spenders: []`.
 
 ## Upgrading from 0.10
 
@@ -1824,6 +1934,7 @@ curl https://api.strictledger.com/v1/credits/reserve \
 | `ttl_seconds` | optional | How long the hold lives: 1–2,592,000 (30 days), default 60 |
 | `item_key` | optional | Charge this item only once. See [below](#charge-once-per-item-over-http). |
 | `metadata` | optional | Stored with the hold, and on the ledger entry when the hold is charged |
+| `spenders` | optional | Who it's for: up to 5 names, such as `["user:7"]`. Each needs room under its [limits](#put-v1tenantstenant_idlimits). |
 | `retry_ended_hold` | optional | `true`: if this `Idempotency-Key` already made a hold that was released or expired without charging, make a new one. A hold that is pending or committed is still answered as before, so nothing is charged twice. Default `false`. It isn't part of the body a repeated key is compared with. |
 
 Allowed (200):
@@ -1844,6 +1955,24 @@ same answer, with `available_credits` 0:
 ```json
 { "allowed": false, "error": "insufficient_credits", "available_credits": 1458, "requested_credits": 1000000 }
 ```
+
+No room under a spender's limit (403). `resets_at` is null for a `total` limit:
+
+```json
+{
+  "allowed": false,
+  "error": "spending_limit_reached",
+  "spender": "user:7",
+  "period": "month",
+  "limit": 200,
+  "used": 198,
+  "requested_credits": 5,
+  "resets_at": "2027-01-01T00:00:00Z",
+  "available_credits": 1458
+}
+```
+
+Neither refusal is stored, so the same `Idempotency-Key` can go through later.
 
 ### `POST /v1/credits/commit`
 
@@ -2251,13 +2380,51 @@ The records come type by type, oldest first within the first three:
 | `type` | What it is |
 | --- | --- |
 | `ledger_entry` | A change of the balance, as in [`GET /v1/ledger`](#get-v1ledger) |
-| `charge` | A hold, and what was charged of it: `reservation_id`, `status`, `feature`, `item_key`, `reserved_credits`, `charged_credits`, `refunded_credits`, `metadata` and its times |
+| `charge` | A hold, and what was charged of it: `reservation_id`, `status`, `feature`, `item_key`, `reserved_credits`, `charged_credits`, `refunded_credits`, `metadata`, `spenders` and its times |
 | `expiring_credits` | A grant of credits that expire: `bucket_id`, `granted_credits`, `remaining_credits`, `reason` and its times |
 | `item` | An item the tenant owns: `feature`, `item_key`, `credits_paid`, `reservation_id`, `purchased_at` |
 | `request` | A request of the last days, and the answer kept to replay: `idempotency_key`, `endpoint`, `response_status`, `response_body`, `created_at` |
 | `payment` | A payment in your [connected Stripe](#connect-stripe) that added credits: `payment_id`, `ledger_entry_id`, `credits`, `amount` (in the currency's smallest unit), `currency`, `created_at`, and its `refunds`, each with `refund_id`, `amount`, `currency`, `undone`, `credits_taken_back`, `credits_already_spent`, `created_at` |
+| `spender` | Someone its charges named, or who has limits: `spender`, `limits`, `created_at`, and `days`, each with `day` (UTC) and `credits` |
 
 It costs reads like the exports: one per 100 rows of its `limit`.
+
+### `PUT /v1/tenants/{tenant_id}/limits`
+
+Sets all [spending limits](#spending-limits) of one spender, or of a kind
+(`user:*`). A period that is left out, or `null`, has no limit. No
+`Idempotency-Key` is needed: a repeat sets the same limits.
+
+```bash
+curl -X PUT https://api.strictledger.com/v1/tenants/cus_123/limits \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"spender": "user:7", "month": 200}'
+```
+
+It answers with what the spender may use and has used:
+
+```json
+{
+  "spender": "user:7",
+  "limits": { "day": null, "week": null, "month": 200, "total": null },
+  "limits_from": "user:7",
+  "used": { "day": 5, "week": 5, "month": 45, "total": 310 },
+  "resets_at": { "day": "2026-12-29T00:00:00Z", "week": "2027-01-04T00:00:00Z", "month": "2027-01-01T00:00:00Z" }
+}
+```
+
+`wallet_not_found` (404): the tenant has never been granted credits.
+`rate_limited` (429): more than 100,000 new names in a day; use `user:*` for a
+limit that many share.
+
+### `GET /v1/tenants/{tenant_id}/spending`
+
+The tenant's spenders in order of their names, a page at a time:
+`{ "spenders": […], "resets_at": {…}, "next_cursor": "…", "has_more": false }`,
+each spender as above. Takes `spender` (only that one), `kind` (`user` for
+`user:7`), `cursor` and `limit` (1 to 1000, default 100). `spender` can't be
+combined with `kind` or `cursor`. It costs reads like the exports.
 
 ### `DELETE /v1/tenants/{tenant_id}`
 
