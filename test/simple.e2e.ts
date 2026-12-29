@@ -7,7 +7,7 @@
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/simple.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { DEFAULT_FEATURE, InsufficientCreditsError, StrictLedgerApiError, StrictLedgerClient, noCharge } from "../index.ts";
+import { DEFAULT_FEATURE, InsufficientCreditsError, StrictLedgerApiError, StrictLedgerClient, StrictLedgerNetworkError, noCharge } from "../index.ts";
 
 // These checks create data. Refuse anything but a local server unless told otherwise.
 {
@@ -123,6 +123,60 @@ await check("a charge whose hold ended before its commit can be retried under th
   assert.notEqual(paid.chargeId, dead.reservationId);
   assert.deepEqual(await ledger.charge(c, 10, { idempotencyKey: key }), paid);
   assert.equal(await ledger.getBalance(c), 0);
+});
+
+// What `charge` did before 0.14, with the keys it used.
+const before014 = async (c: string, credits: number, key: string, finish = true) => {
+  const hold = await ledger.reserve({ tenantId: c, estimateCredits: credits, retryEndedHold: true }, { idempotencyKey: `${key}:reserve` });
+  assert.ok(hold.allowed);
+  const { reservationId } = hold;
+  if (finish) await ledger.commit({ tenantId: c, reservationId, actualCreditsUsed: credits }, { idempotencyKey: `${reservationId}:commit` });
+  return reservationId;
+};
+
+await check("an order charged by an older version isn't charged again after an upgrade", async () => {
+  for (const finished of [true, false]) {
+    const c = customer(), key = `order:${c}`;
+    await ledger.addCredits(c, 100);
+    const chargeId = await before014(c, 30, key, finished);
+    assert.deepEqual(await ledger.charge(c, 30, { idempotencyKey: key }), { balance: 70, chargeId }, `finished: ${finished}`);
+    assert.deepEqual(await ledger.charge(c, 30, { idempotencyKey: key }), { balance: 70, chargeId });
+    const wallet = await ledger.getWallet(c);
+    assert.deepEqual([wallet.availableCredits, wallet.reservedCredits], [70, 0]);
+    await assert.rejects(ledger.charge(c, 31, { idempotencyKey: key }), { code: "idempotency_key_mismatch" });
+  }
+  // And back to it: refused, not charged twice.
+  const c = customer(), key = `order:${c}`;
+  await ledger.addCredits(c, 100);
+  await ledger.charge(c, 30, { idempotencyKey: key });
+  await assert.rejects(before014(c, 30, key), { code: "idempotency_key_reused" });
+  assert.equal(await ledger.getBalance(c), 70);
+});
+
+await check("charge is one request, and an answer that got lost doesn't charge twice", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 100);
+  const sent: string[] = [];
+  let lose = 0;
+  const watched = new StrictLedgerClient({
+    baseUrl, apiKey, retryDelayMs: 1,
+    fetch: async (url, init) => {
+      const response = await fetch(url, init);
+      sent.push(`${init?.method} ${new URL(String(url)).pathname}`);
+      if (lose-- > 0) throw new TypeError("connection reset"); // after the server did it
+      return response;
+    },
+  });
+  assert.equal((await watched.charge(c, 5, { metadata: { order: 1 } })).balance, 95);
+  assert.deepEqual(sent, ["POST /v1/credits/charge"]);
+  lose = 2;
+  assert.equal((await watched.charge(c, 5)).balance, 90);
+  assert.equal(sent.length, 4);
+  // Lost for good: with a key of your own, trying again is safe.
+  lose = 3;
+  await assert.rejects(watched.charge(c, 5, { idempotencyKey: "order" }), StrictLedgerNetworkError);
+  assert.equal((await watched.charge(c, 5, { idempotencyKey: "order" })).balance, 85);
+  assert.equal(await ledger.getBalance(c), 85);
 });
 
 await check("a plain reserve keeps answering with a hold that was released, unless asked not to", async () => {

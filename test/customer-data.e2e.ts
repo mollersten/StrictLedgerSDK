@@ -108,13 +108,13 @@ await check("getCustomerData returns everything, as plain data", async () => {
 await check("getCustomerData reads every page", async () => {
   const id = customer();
   await ledger.addCredits(id, 1000);
-  // 2 entries, a charge and 2 requests each: more than one page of 1,000.
+  // 2 entries, a charge and a request each: more than one page of 1,000.
   for (let i = 0; i < 260; i += 20) await Promise.all(Array.from({ length: 20 }, () => ledger.charge(id, 1)));
   const data = await ledger.getCustomerData(id);
   assert.equal(data.charges.length, 260);
   assert.equal(data.ledger.length, 521);
   assert.equal(new Set(data.ledger.map((e) => e.id)).size, 521);
-  assert.equal(data.requests.length, 521);
+  assert.equal(data.requests.length, 261);
 });
 
 await check("deleteCustomer deletes for good, and a late webhook can't undo it", async () => {

@@ -115,9 +115,9 @@ export interface StrictLedgerClientOptions {
 export interface RequestOptions {
   /**
    * Supply your own key to make a call idempotent across process restarts.
-   * A key replays the first answer it got, except a `reserve` refused for
-   * too few credits: that wrote nothing, so the same call goes through after
-   * a top-up.
+   * A key replays the first answer it got, except a hold or a charge refused
+   * for too few credits: that wrote nothing, so the same call goes through
+   * after a top-up.
    * Keys are remembered for 7 days; `chargeOnce` doesn't rely on them (an
    * owned item stays owned).
    */
@@ -1142,8 +1142,8 @@ export interface ChargeOptions {
   metadata?: Metadata;
   /**
    * Makes the call safe to repeat, e.g. an order id: the same key charges
-   * once. After an attempt that charged nothing (too few credits, a crash
-   * halfway) the same key can be used to try again.
+   * once. After an attempt that charged nothing, because of too few credits,
+   * the same key can be used to try again.
    */
   idempotencyKey?: string;
   /**
@@ -1361,16 +1361,24 @@ export class StrictLedgerClient {
       throw new TypeError(`charge: credits must be a positive whole number, got ${String(credits)}`);
     }
     const { feature, metadata, idempotencyKey, spender } = options;
-    const hold = await this.reserve(
-      { tenantId, feature, estimateCredits: credits, spender, retryEndedHold: idempotencyKey === undefined ? undefined : true },
+    const { status, body, upgrade } = await this.#post(
+      "/v1/credits/charge",
+      {
+        tenant_id: tenantId,
+        feature: feature ?? DEFAULT_FEATURE,
+        credits,
+        metadata: metadata ?? {},
+        spenders: toSpenders(spender),
+      },
+      // Before 0.14 a charge was a hold with this key, and then a commit. Under
+      // the same name the server knows a charge that was made, or begun, by an
+      // older version, and doesn't make it again.
       { idempotencyKey: idempotencyKey === undefined ? undefined : `${idempotencyKey}:reserve` },
+      [402, 403],
     );
-    if (!hold.allowed) throw denied(hold);
-    const commit = await this.commit(
-      { tenantId, reservationId: hold.reservationId, actualCreditsUsed: credits, metadata },
-      { idempotencyKey: `${hold.reservationId}:commit` },
-    );
-    return { balance: commit.availableCredits, chargeId: hold.reservationId };
+    const refused = toDenied(status, body, upgrade);
+    if (refused) throw denied(refused);
+    return { balance: num(body.available_credits), chargeId: str(body.reservation_id) };
   }
 
   /**
@@ -1614,18 +1622,8 @@ export class StrictLedgerClient {
       options,
       [402, 403],
     );
-    // Any other 403 (a suspended account, say) is an error, as always.
-    if (status === 403 && body.error !== "spending_limit_reached") throw new StrictLedgerApiError(status, body, undefined, undefined, upgrade);
-    if (status === 402 || status === 403) {
-      return {
-        allowed: false,
-        error: status === 402 ? "insufficient_credits" : "spending_limit_reached",
-        availableCredits: num(body.available_credits),
-        requestedCredits: num(body.requested_credits),
-        ...(status === 403 ? { spendingLimit: toLimitReached(body) } : {}),
-        ...(upgrade ? { upgrade } : {}),
-      };
-    }
+    const refused = toDenied(status, body, upgrade);
+    if (refused) return refused;
     return {
       allowed: true,
       reservationId: str(body.reservation_id),
@@ -2738,7 +2736,22 @@ export class StrictLedgerClient {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** The error for a hold that was refused. */
+/** The refusal of a hold or a charge, if the answer is one. */
+function toDenied(status: number, body: Json, upgrade: UpgradeNotice | undefined): ReserveDenied | undefined {
+  if (status !== 402 && status !== 403) return undefined;
+  // Any other 403 (a suspended account, say) is an error, as always.
+  if (status === 403 && body.error !== "spending_limit_reached") throw new StrictLedgerApiError(status, body, undefined, undefined, upgrade);
+  return {
+    allowed: false,
+    error: status === 402 ? "insufficient_credits" : "spending_limit_reached",
+    availableCredits: num(body.available_credits),
+    requestedCredits: num(body.requested_credits),
+    ...(status === 403 ? { spendingLimit: toLimitReached(body) } : {}),
+    ...(upgrade ? { upgrade } : {}),
+  };
+}
+
+/** The error for a hold or a charge that was refused. */
 function denied(hold: ReserveDenied): InsufficientCreditsError | SpendingLimitError {
   const credits = { available_credits: hold.availableCredits, requested_credits: hold.requestedCredits };
   const reached = hold.spendingLimit;

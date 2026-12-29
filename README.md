@@ -180,13 +180,15 @@ with the order if you might.
 **Throws** `InsufficientCreditsError` when the balance is too low. Nothing is
 charged.
 
+It's one request to the API. Does the price depend on what the work uses? Then
+use [`meter`](#meter).
+
 **Optional settings:**
 - `feature`: what the charge is for, such as `"report"`. It's shown in the
   customer's ledger.
 - `idempotencyKey`: a name for this charge, such as an order id. Calling again
-  with the same key charges nothing more. If the first call charged nothing
-  (too few credits, or a crash halfway), calling again with the same key
-  tries again.
+  with the same key charges nothing more. If the first call charged nothing,
+  because of too few credits, calling again with the same key tries again.
 - `metadata`: stored on the ledger entry.
 - `spender`: which user, project or AI agent the charge is for, such as
   `"user:7"`. See [Spending limits](#spending-limits).
@@ -1409,7 +1411,7 @@ Common codes on `StrictLedgerApiError`:
 
 ## Retries, timeouts and idempotency
 
-- **Safe retries:** every grant, reserve, commit, release, refund, revoke and import sends an
+- **Safe retries:** every grant, charge, reserve, commit, release, refund, revoke and import sends an
   `Idempotency-Key`. The client
   retries on network errors and 5xx responses with exponential backoff, and
   on rate limits (`rate_limited`) after the server's `Retry-After` (at most
@@ -1425,7 +1427,7 @@ Common codes on `StrictLedgerApiError`:
 
   A key replays the first answer it got, except a hold or charge refused for
   too few credits: that changed nothing, so the same call goes through after
-  a top-up. If the hold behind a `charge`, `meter` or `withCreditHold` ended
+  a top-up. If the hold behind a `meter` or `withCreditHold` ended
   without charging, calling again with the same key makes a new one. A plain
   `reserve` answers with the ended hold unless you pass
   `retryEndedHold: true`. Keys are remembered for 7 days, longer than payment
@@ -1642,6 +1644,20 @@ deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
 
+## Upgrading from 0.13
+
+0.14 changes nothing you call. `charge` is now one request instead of two, so it
+takes about half the time. The answer, the errors and the ledger entries are the
+same, except that both entries now have the same key, `<idempotencyKey>:reserve`.
+
+- **Orders from before the upgrade are safe:** charge one again with the same
+  `idempotencyKey`, and it isn't charged twice. A charge that 0.13 began and
+  didn't finish is finished. As always, a key is remembered for 7 days.
+- **Don't go back to 0.13 with orders that 0.14 charged:** repeating one of them
+  within those 7 days throws `idempotency_key_reused`, and charges nothing.
+- **Do your tests make up answers for the API?** `charge` now calls
+  `POST /v1/credits/charge`.
+
 ## Upgrading from 0.12
 
 0.13 changes nothing you call. `getCustomerData` also returns `missedPayments`,
@@ -1780,12 +1796,13 @@ from any language that can send HTTPS requests.
 | Credits | Whole numbers, up to 9,007,199,254,740,991 (2^53 − 1) |
 | Times | RFC 3339 in UTC, such as `2026-12-31T23:59:59Z` |
 | `tenant_id`, `feature`, `item_key` | 1–255 characters, no control characters |
-| `metadata` | Any JSON object, up to 16 KB. Stored with the grant, hold or commit. The entries that charge for a hold (`COMMIT` and `OVERAGE_DEDUCT`) have the metadata of the hold and of its commit together, under `metadata.metadata`. |
+| `metadata` | Any JSON object, up to 16 KB. Stored with the grant, charge, hold or commit. The entries that charge for a hold (`COMMIT` and `OVERAGE_DEDUCT`) have the metadata of the hold and of its commit together, under `metadata.metadata`. |
 | `reason` | Free text, up to 1,024 characters |
 
 | Method | Path | Does |
 | --- | --- | --- |
 | `POST` | [`/v1/credits/grant`](#post-v1creditsgrant) | Add credits to a tenant's wallet |
+| `POST` | [`/v1/credits/charge`](#post-v1creditscharge) | Charge a fixed price |
 | `POST` | [`/v1/credits/reserve`](#post-v1creditsreserve) | Put a hold on credits |
 | `POST` | [`/v1/credits/commit`](#post-v1creditscommit) | Charge a hold with what was used |
 | `POST` | [`/v1/credits/release`](#post-v1creditsrelease) | Cancel a hold |
@@ -1815,7 +1832,7 @@ charge twice:
   Keys are kept for good, so don't put personal data, such as an email
   address, in one.
 - **New action:** use a new key.
-- **A reserve refused for too few credits (402) isn't stored:** nothing was
+- **A charge or reserve refused for too few credits (402) isn't stored:** nothing was
   written, so the same request with the same key goes through after a top-up.
   A commit refused with 402 is stored: to commit again, after a top-up or
   with a lower amount, use a new key.
@@ -1858,7 +1875,7 @@ field, such as `invalid_amount`, `invalid_ttl_seconds` or `invalid_item_key`.
 ### Rate-limit headers
 
 Limits count actions, as described under [Rate limits](#rate-limits):
-- `POST /v1/credits/grant` is one action.
+- `POST /v1/credits/grant` and `POST /v1/credits/charge` are one action each.
 - `POST /v1/credits/reserve` plus its commit or release is one action, split
   half and half.
 - Reads (`GET`) and `PATCH /v1/settings` have a per-second limit of their
@@ -1923,6 +1940,50 @@ curl https://api.strictledger.com/v1/credits/grant \
 - 422 `invalid_expires_at`: the expiry isn't in the future, or is past the
   year 9999.
 - 422 `balance_overflow`: the balance would exceed the maximum.
+
+### `POST /v1/credits/charge`
+
+Charges a fixed price, in one request. For work whose price you know only
+afterwards, use [reserve](#post-v1creditsreserve) and
+[commit](#post-v1creditscommit).
+
+```bash
+curl https://api.strictledger.com/v1/credits/charge \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
+  -H "Idempotency-Key: order_1042" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id": "cus_123", "feature": "report", "credits": 5}'
+```
+
+| Field | | |
+| --- | --- | --- |
+| `tenant_id` | required | |
+| `feature` | required | What you charge for, such as `"report"` |
+| `credits` | required | Credits to take, at least 1 |
+| `metadata` | optional | Stored on the ledger entry |
+| `spenders` | optional | Who it's for: up to 5 names, such as `["user:7"]`. Each needs room under its [limits](#put-v1tenantstenant_idlimits). |
+
+Charged (200):
+
+```json
+{
+  "allowed": true,
+  "reservation_id": "4d8a9515-00cc-4421-8753-c3996a5d3cda",
+  "status": "COMMITTED",
+  "charged_credits": 5,
+  "available_credits": 1495,
+  "reserved_credits": 0,
+  "expiring_credits": 0
+}
+```
+
+Store `reservation_id` with the order if you might [refund](#post-v1creditsrefund)
+it. In the ledger, a charge has the same two entries as a hold that was
+committed: `RESERVE` and `COMMIT`.
+
+With too few credits (402) or no room under a spender's limit (403), the answer
+is the same as from [reserve](#post-v1creditsreserve). Nothing is charged or
+stored, so the same `Idempotency-Key` can go through later.
 
 ### `POST /v1/credits/reserve`
 
@@ -2578,34 +2639,36 @@ server is up. `/healthz` also checks that the server can reach its database.
 
 ## Performance
 
-Measured on 2026-12-14 against the production API. One client ran from Europe,
-raising the number of requests in flight step by step. Each step ran for 15
-seconds on an account with no rate limits.
+Measured on 2026-12-23 against the production API in Stockholm. The load came from
+the API's own server, so there is no network between them in these numbers, and
+the load took some of the server's power. The number of requests in flight was raised step by
+step, and each step ran for 5 minutes on an account with no rate limits.
 
 A step **passes** only if p95 latency is under 500 ms, p99 is under 1 s, and
 fewer than 2% of requests fail. The table shows the busiest step that passed
-and the first step that failed. Latencies are measured at the client, so they
-include about 40 ms of network between the client and the API.
+and the first step that failed.
 
-| Workload | Busiest passing step | Its p95 / p99 | First failing step |
+| Workload | Busiest passing step | Its p95 | First failing step |
 | --- | --- | --- | --- |
-| `GET /livez` (no database) | 3,900 req/s at 256 in flight | 252 ms / 467 ms | 512 in flight: p95 652 ms |
-| `GET /v1/tenants/{id}/wallet` | 474 req/s at 192 in flight | 410 ms / 626 ms | 256 in flight: p95 546 ms |
-| `reserve` + `commit`, spread over 200 customers | 263 req/s (131 charges/s) at 32 in flight | 134 ms / 176 ms | 48 in flight: p95 794 ms |
-| `reserve` + `commit`, all on one customer | 16 req/s (8 charges/s) at 2 in flight | 169 ms / 210 ms | 4 in flight: p95 577 ms |
+| `GET /v1/tenants/{id}/wallet` | about 4,900 req/s at 2,048 in flight | 446 ms | 2,560 in flight: p95 552 ms |
+| `reserve` + `commit`, spread over 1,000 customers | about 2,000 req/s (1,000 charges/s) at 256 in flight | 435 ms | 320 in flight: p95 511 ms |
+| `reserve` + `commit`, all on one customer | about 600 req/s (300 charges/s) at 96 in flight | 482 ms | 128 in flight: p95 647 ms |
 
 These limits are shared by all accounts on the API. These are the numbers for
 the API itself, before any plan limit.
 
+- **`charge` is one request now.** When this was measured, a charge was always a
+  hold and a commit. On our own test machine, one request handles about twice as
+  many charges a second as the two.
+- **From your own servers, add the network:** the time a request takes to
+  Stockholm and back.
 - **One customer is the slowest case.** A charge holds that customer's wallet
   until it finishes, so heavy traffic on one customer runs one charge at a
   time. Spread across customers, charges run in parallel.
-- **Past the API's capacity, requests wait instead of failing.** With 48
-  charge requests in flight, the step missed the latency target, but no request
-  failed. In an earlier run that went further, no request returned an error
-  until about 1,000 were in flight. Past that point, requests timed out at the
-  load tester's 15 s limit. Keep the SDK's default timeout and retries, so that
-  a slow request is retried with the same idempotency key.
+- **Past the API's capacity, requests wait instead of failing.** Of about 10
+  million requests, none failed; the steps that didn't pass were only too slow.
+  Keep the SDK's default timeout and retries, so that a slow request is retried
+  with the same idempotency key.
 - **Credits stayed correct.** After each run, every wallet's balance matched
   the sum of its ledger entries, and no hold was left open.
 

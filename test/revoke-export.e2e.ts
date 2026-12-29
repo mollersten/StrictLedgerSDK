@@ -106,12 +106,12 @@ await check("revokeGrant refuses another customer's grant and bad amounts", asyn
 // --- exports -----------------------------------------------------------------
 
 /** Every entry from `cursor`, retrying until there are `count` (see listLedger). */
-async function exportAll(count: number, cursor?: string): Promise<{ entries: LedgerEntry[]; cursor: string | null }> {
+async function exportAll(count: number, cursor?: string, tenantId?: string): Promise<{ entries: LedgerEntry[]; cursor: string | null }> {
   const deadline = Date.now() + 30_000;
   for (;;) {
     const entries: LedgerEntry[] = [];
     let last: string | null = null;
-    for await (const page of ledger.exportLedger({ cursor, limit: 3 })) {
+    for await (const page of ledger.exportLedger({ cursor, tenantId, limit: 3 })) {
       entries.push(...page.entries);
       last = page.nextCursor;
     }
@@ -171,14 +171,14 @@ await check("usage per team adds up over every way to charge (the README's recip
   }));
   await ledger.charge(c, 1);
 
+  const written = (await ledger.getWallet(c)).recentLedger.length;
+  const { entries } = await exportAll(written, undefined, c);
   const used = new Map<string, number>();
-  for await (const page of ledger.exportLedger({ tenantId: c })) {
-    for (const entry of page.entries) {
-      // OVERAGE_DEDUCT: what the work used beyond its hold
-      if (entry.entryType !== "COMMIT" && entry.entryType !== "OVERAGE_DEDUCT") continue;
-      const { team = "unknown" } = (entry.metadata.metadata ?? {}) as { team?: string };
-      used.set(team, (used.get(team) ?? 0) - entry.deltaAvailable - entry.deltaReserved);
-    }
+  for (const entry of entries) {
+    // OVERAGE_DEDUCT: what the work used beyond its hold
+    if (entry.entryType !== "COMMIT" && entry.entryType !== "OVERAGE_DEDUCT") continue;
+    const { team = "unknown" } = (entry.metadata.metadata ?? {}) as { team?: string };
+    used.set(team, (used.get(team) ?? 0) - entry.deltaAvailable - entry.deltaReserved);
   }
   assert.deepEqual(Object.fromEntries(used), { sales: 24, support: 6, unknown: 1 });
   assert.equal(await ledger.getBalance(c), 100 - 31);
