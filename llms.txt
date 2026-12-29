@@ -118,8 +118,8 @@ else. The code samples below follow the rules; copy their shape.
      app, for example from metadata the app itself set when it created the
      checkout, and always credit that customer.
    - **A call that charged nothing can be repeated with the same key.** After
-     `InsufficientCreditsError` and a top-up, or a crash halfway, `charge`
-     with the same order id tries again. So never make up a new key for a
+     `InsufficientCreditsError` and a top-up, `charge` with the same order
+     id tries again. So never make up a new key for a
      retry of the same order: that could charge it twice.
    - **A repeat with the same key answers with the first call's result,** so a
      repeated `addCredits` returns the balance from that time, not the current
@@ -270,7 +270,9 @@ else. The code samples below follow the rules; copy their shape.
     **`deleteCustomer` can't be undone:** never call it yourself to test or
     clean up with a live key, and only build it in where the user asks for it.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
-    rules apply. See the HTTP API section of the README.
+    rules apply. See the HTTP API section of the README. A fixed price is one
+    call, `POST /v1/credits/charge`; metered work is a reserve before it and
+    a commit after it.
 
 ## Install and set up
 
