@@ -396,6 +396,8 @@ export interface CustomerData {
   payments: CustomerPayment[];
   /** Everyone their charges named as a `spender`, or who has limits. */
   spenders: CustomerSpender[];
+  /** What the daily check of your Stripe found, if you've turned it on: their payments and refunds that never reached us. */
+  missedPayments: CustomerMissedPayment[];
 }
 
 export interface CustomerCharge {
@@ -452,7 +454,24 @@ export interface CustomerPayment {
   amount: number | null;
   currency: string | null;
   refunds: CustomerPaymentRefund[];
+  /** When it was paid. Null when Stripe didn't tell us. */
+  paidAt: string | null;
   createdAt: string;
+}
+
+/** A payment or refund in your connected Stripe that never reached us by itself. */
+export interface CustomerMissedPayment {
+  paymentId: string;
+  /** Null when it's the payment itself. */
+  refundId: string | null;
+  /** What it does to the balance: credits added, taken back, or given back when a refund fails. */
+  change: "add" | "take_back" | "give_back";
+  /** The credits the payment buys. Null for a refund. */
+  credits: number | null;
+  happenedAt: string;
+  foundAt: string;
+  /** Whether the check did it. If not, your dashboard asked you, or you chose to leave it. */
+  done: boolean;
 }
 
 /** A refund of such a payment, or a dispute that withdrew it. */
@@ -1864,7 +1883,17 @@ export class StrictLedgerClient {
             creditsAlreadySpent: num(refund.credits_already_spent),
             createdAt: str(refund.created_at),
           })),
+          paidAt: strOrNull(r.paid_at),
           createdAt: str(r.created_at),
+        })),
+        missedPayments: of("missed_payment").map((r) => ({
+          paymentId: str(r.payment_id),
+          refundId: strOrNull(r.refund_id),
+          change: str(r.change) as CustomerMissedPayment["change"],
+          credits: typeof r.credits === "number" ? r.credits : null,
+          happenedAt: str(r.happened_at),
+          foundAt: str(r.found_at),
+          done: r.done === true,
         })),
       };
     }

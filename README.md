@@ -904,8 +904,8 @@ await ledger.deleteCustomer("cus_123"); // for good
 - **`getCustomerData`** returns everything: balances, every ledger entry,
   every charge and hold, credits that expire, the items they own, the requests
   of the last days with their stored answers, their payments in your
-  [connected Stripe](#connect-stripe), and their
-  [spenders](#spending-limits) with what each used per day.
+  [connected Stripe](#connect-stripe), those that the daily check found, and
+  their [spenders](#spending-limits) with what each used per day.
 - **`deleteCustomer`** deletes all of that at once. **It can't be undone.**
   Credits they have left are lost, so refund them first if you owe them
   that, and save what your bookkeeping has to keep.
@@ -932,8 +932,8 @@ Both work with test keys too, and neither counts as an action.
 
 Connect your own Stripe, and your customers' payments become credits by
 themselves: no webhook to write or host. A refund takes back what's still
-unspent. You still make the payment page and keep the money; we never ask for a
-Stripe API key.
+unspent. You still make the payment page and keep the money; you don't have
+to give us a Stripe API key.
 
 **1. Connect it once.** Press "connect live payments" on
 [your dashboard](https://strictledger.com/dashboard#stripe). It gives you an
@@ -1044,6 +1044,9 @@ is written in:
 npx strictledger-sdk check-stripe          # shows what's missing, changes nothing
 npx strictledger-sdk check-stripe --fix    # adds and takes back the credits too
 ```
+
+Does your dashboard show a "Daily check" under Your Stripe, and have you turned it
+on? Then we do this for you every night, and you don't need the command.
 
 It reads two environment variables:
 
@@ -1638,6 +1641,14 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.12
+
+0.13 changes nothing you call. `getCustomerData` also returns `missedPayments`,
+what the daily check of your Stripe found, and says when a payment was made in
+`paidAt`. So upgrade before you turn on that check, to show a customer everything
+that's stored. If your tests make up a `CustomerData`, give it
+`missedPayments: []`.
 
 ## Upgrading from 0.11
 

@@ -45,20 +45,28 @@ async function rejectsWith(promise: Promise<unknown>, status: number, code: stri
 await check("getCustomerData has the payments of a connected Stripe", async () => {
   const createdAt = "2026-12-26T19:57:32.182710Z";
   const refund = { refund_id: "re_1", amount: 500, currency: "usd", undone: false, credits_taken_back: 40, credits_already_spent: 10, created_at: createdAt };
-  const payment = { type: "payment", payment_id: "pi_1", ledger_entry_id: "e1", credits: 100, amount: 1000, currency: "usd", refunds: [refund], created_at: createdAt };
-  const answer = { tenant_id: "cus_1", imported: null, records: [payment, { ...payment, payment_id: "in_1", amount: null, currency: null, refunds: [] }], has_more: false };
+  const paidAt = "2026-12-24T08:00:00.000000Z";
+  const payment = { type: "payment", payment_id: "pi_1", ledger_entry_id: "e1", credits: 100, amount: 1000, currency: "usd", refunds: [refund], paid_at: paidAt, created_at: createdAt };
+  const missed = { type: "missed_payment", payment_id: "pi_1", refund_id: null, change: "add", credits: 100, happened_at: paidAt, found_at: createdAt, done: true };
+  const answer = { tenant_id: "cus_1", imported: null, records: [payment, { ...payment, payment_id: "in_1", amount: null, currency: null, refunds: [], paid_at: undefined },
+    missed, { ...missed, refund_id: "re_1", change: "take_back", credits: null, done: false }], has_more: false };
   const fake = new StrictLedgerClient({ baseUrl, apiKey, fetch: async () => Response.json(answer) });
-  const { payments, ledger: entries } = await fake.getCustomerData("cus_1");
+  const { payments, missedPayments, ledger: entries } = await fake.getCustomerData("cus_1");
   assert.deepEqual(entries, []);
   assert.deepEqual(payments, [
-    { paymentId: "pi_1", ledgerEntryId: "e1", credits: 100, amount: 1000, currency: "usd", createdAt,
+    { paymentId: "pi_1", ledgerEntryId: "e1", credits: 100, amount: 1000, currency: "usd", paidAt, createdAt,
       refunds: [{ refundId: "re_1", amount: 500, currency: "usd", undone: false, creditsTakenBack: 40, creditsAlreadySpent: 10, createdAt }] },
-    { paymentId: "in_1", ledgerEntryId: "e1", credits: 100, amount: null, currency: null, createdAt, refunds: [] },
+    { paymentId: "in_1", ledgerEntryId: "e1", credits: 100, amount: null, currency: null, paidAt: null, createdAt, refunds: [] },
+  ]);
+  assert.deepEqual(missedPayments, [
+    { paymentId: "pi_1", refundId: null, change: "add", credits: 100, happenedAt: paidAt, foundAt: createdAt, done: true },
+    { paymentId: "pi_1", refundId: "re_1", change: "take_back", credits: null, happenedAt: paidAt, foundAt: createdAt, done: false },
   ]);
   // A customer without any.
   const id = customer();
   await ledger.addCredits(id, 1);
-  assert.deepEqual((await ledger.getCustomerData(id)).payments, []);
+  const none = await ledger.getCustomerData(id);
+  assert.deepEqual([none.payments, none.missedPayments], [[], []]);
 });
 
 await check("getCustomerData returns everything, as plain data", async () => {
