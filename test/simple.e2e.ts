@@ -53,6 +53,34 @@ await check("addCredits with an idempotencyKey adds once, even from a new client
   assert.equal(await ledger.getBalance(c), 40);
 });
 
+await check("addCredits with once adds once, whatever else differs, and shows it in the ledger", async () => {
+  const c = customer();
+  const once = "sub_123:2027-01-01";
+  const end = new Date(Date.now() + 30 * 86_400_000);
+  assert.equal(await ledger.addCredits(c, 150, { once, expiresAt: end }), 150);
+  await ledger.charge(c, 50);
+  assert.equal(await client().addCredits(c, 300, { once }), 100);
+  assert.equal(await ledger.addCredits(c, 150, { once, expiresAt: new Date(0), idempotencyKey: `invoice:${c}` }), 100);
+  assert.deepEqual(
+    await Promise.all([1, 2, 3].map(() => client().addCredits(c, 150, { once: "sub_123:2027-02-01" }))),
+    [250, 250, 250],
+  );
+
+  const again = await ledger.grant({ tenantId: c, amount: 300, once });
+  assert.deepEqual([again.alreadyGranted, again.grantedCredits, again.availableCredits], [true, 0, 250]);
+  assert.equal(again.bucketId, undefined);
+  const next = await ledger.grant({ tenantId: c, amount: 1, once: "extra" });
+  assert.deepEqual([next.alreadyGranted, next.grantedCredits], [false, 1]);
+  assert.equal((await ledger.grant({ tenantId: c, amount: 1 })).alreadyGranted, false);
+
+  const { recentLedger } = await ledger.getWallet(c);
+  const grants = recentLedger.filter((e) => e.entryType === "GRANT");
+  assert.deepEqual(grants.map((e) => e.once).sort(), ["extra", null, once, "sub_123:2027-02-01"].sort());
+  assert.equal(grants.find((e) => e.once === once)!.id, again.ledgerEntryId);
+  assert.equal(recentLedger.find((e) => e.entryType === "COMMIT")!.once, null);
+  await assert.rejects(ledger.addCredits(c, 1, { once: "" }), (e) => e instanceof StrictLedgerApiError && e.code === "invalid_once");
+});
+
 await check("addCredits with expiresAt adds expiring credits", async () => {
   const c = customer();
   await ledger.addCredits(c, 30, { expiresAt: new Date(Date.now() + 86_400_000), reason: "monthly allowance" });

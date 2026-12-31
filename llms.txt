@@ -87,42 +87,51 @@ else. The code samples below follow the rules; copy their shape.
    provider, follow the rest of this rule. Details: "Connect Stripe" in the
    README.
 
-   For everything else, pass an
-   `idempotencyKey` built from the event's id: `signup:${userId}` for a signup
-   bonus, the payment id for a top-up, the order id for an order charged with
+   **Every other time the app gives credits, pass `once`** (SDK 0.15 or later):
+   a name for those credits. The server gives a customer credits for a name one
+   time, for good, so the app needs no table of what it already gave:
+   - `once: "signup"` for a signup bonus;
+   - `once: "monthly:2027-01"` for a month's allowance, with the month it's for;
+   - the payment id for a top-up from a webhook. Also pass it as
+     `idempotencyKey`, so that a refund can find the grant by it.
+
+   A repeat adds nothing, also when the amount or `expiresAt` differs. It isn't
+   an error: it returns the balance (as it is now, or, for the very same call
+   with the same `idempotencyKey`, as it was after the first one).
+   - **Never build the name from something that changes between two runs for
+     the same credits**, such as the current time, an event's id or an amount.
+     A payment provider can make a second invoice in the same month, for an
+     added seat say: only give a subscription's credits for an invoice that
+     starts a period (in Stripe, `billing_reason` `subscription_create` or
+     `subscription_cycle`), and use that invoice's id.
+   - **If the app already gives credits without names,** those don't count: the
+     same payment or month would be given once more under a name. So when you
+     change an existing app, start names with new customers and the next month,
+     and keep its own check for everything from before, such as its table of
+     credited payments: a provider can send an old payment again.
+   - **In a webhook, verify first:** check the provider's signature on the raw
+     request body, as its docs describe, and reject the request if it fails.
+     Take the customer and amount from the verified event, or from the app's
+     own records, never from anything unsigned. Without this, anyone can post
+     to the webhook and mint credits. If `addCredits` fails, answer with an
+     error so the provider retries. `paymentWebhook` below shows this.
+
+   **For charges and refunds, pass an `idempotencyKey`** built from the event's
+   id: the order id for an order charged with
    `charge` (not `meter`; see rule 7), `refund:${orderId}` for an order's
    one full refund, or the refund's own id (`refund:${refundId}`) when an
-   order can have several partial refunds. A retry, or a duplicate webhook,
-   then can't grant, charge or refund twice.
-   - **The server remembers a key for 7 days.** A webhook can still come
-     later than that (replayed by hand, say). So for webhooks, also record in
-     the app's database which payment ids were credited, in this order:
-     1. verify the provider's webhook signature on the raw request body, as
-        its docs describe, and reject the request if it fails. Take the
-        customer and amount from the verified event, or from the app's own
-        records, never from anything unsigned. Without this, anyone can post
-        to the webhook and mint credits;
-     2. if the payment id is already recorded, answer the webhook with 200
-        and stop;
-     3. call `addCredits` with the payment id as `idempotencyKey`;
-     4. only after it resolves, record the payment id (with a unique
-        constraint on it; a conflict there means a duplicate already recorded
-        it, which counts as success), then answer 200.
-
-     If step 3 fails, answer with an error so the provider retries. If step 4
-     fails, the retry repeats step 3 with the same key, which the server
-     answers without granting again (within its 7 days; after that, step 2
-     is the guard). `paymentWebhook` below shows this.
-   - **Keys are per customer.** The same key used for two customers counts as
-     two separate calls. So decide which customer a payment belongs to in the
-     app, for example from metadata the app itself set when it created the
-     checkout, and always credit that customer.
+   order can have several partial refunds. A retry then can't charge or refund
+   twice. The server remembers a key for 7 days.
+   - **Keys and names are per customer.** The same one used for two customers
+     counts as two separate calls. So decide which customer a payment belongs to
+     in the app, for example from metadata the app itself set when it created
+     the checkout, and always credit that customer.
    - **A call that charged nothing can be repeated with the same key.** After
      `InsufficientCreditsError` and a top-up, `charge` with the same order
      id tries again. So never make up a new key for a
      retry of the same order: that could charge it twice.
    - **A repeat with the same key answers with the first call's result,** so a
-     repeated `addCredits` returns the balance from that time, not the current
+     repeated `charge` returns the balance from that time, not the current
      one. That holds for repeats at the same moment too (duplicate webhooks
      milliseconds apart, a double click): the server takes them one at a
      time per customer, and the later one waits for the first, then gets its
@@ -132,10 +141,8 @@ else. The code samples below follow the rules; copy their shape.
      rule 8, and a later retry with the same key is safe.
    - **A failed signup grant:** if the grant fails, for example because the
      network is down, don't fail the signup. Record in the app's database
-     whether the grant went through. Until it has, retry the same
-     `addCredits` call with the same key, such as on the user's next request.
-     Never retry with a new key. After 6 days, stop retrying and flag it for a
-     human, since the server forgets the key after 7. `grantSignupBonus`
+     whether the grant went through. Until it has, call `addCredits` again with
+     the same `once`, such as on the user's next request. `grantSignupBonus`
      below shows this.
 7. **Don't charge for work that failed.** When an action can fail after it
    starts (a call to an external API, a model call, a file conversion), use
@@ -280,7 +287,7 @@ else. The code samples below follow the rules; copy their shape.
 npm install strictledger-sdk
 ```
 
-Use version 0.8 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports, the lookup by key, charges that can be retried under the same key, `getCustomerData` and `deleteCustomer`. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
+Use version 0.15 or later, which has the seven functions below, `once` for credits, the plan notices described here, `revokeGrant`, the exports, the lookup by key, charges that can be retried under the same key, `getCustomerData` and `deleteCustomer`. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
@@ -349,8 +356,11 @@ Every charge has a **charge id**, for `refund`: `charge` returns it, and
 `item.chargeId`). If the app might refund a charge, store its id with the
 order.
 
-- `addCredits(customerId, credits, { expiresAt?, idempotencyKey?, reason? })`
+- `addCredits(customerId, credits, { once?, expiresAt?, idempotencyKey?, reason? })`
   gives a customer credits. **Returns** the new balance (a number).
+  - `once` is a name for the credits, such as `monthly:2027-01`. If the customer
+    has had credits by that name, nothing is added (rule 6). 1 to 255
+    characters, kept for good: never put personal data in it.
   - `expiresAt` is a `Date` or an ISO 8601 string, for credits that lapse
     (such as a monthly allowance). Leave it out for credits that never
     expire, such as purchased top-ups.
@@ -513,7 +523,7 @@ the full API, so they call the customer id `tenantId`.
   ```ts
   // On a top-up: keep the grant id with the payment.
   const { ledgerEntryId } = await ledger.grant(
-    { tenantId: userId, amount: credits, reason: "top-up" },
+    { tenantId: userId, amount: credits, reason: "top-up", once: paymentId },
     { idempotencyKey: paymentId },
   );
   await db.payments.update(paymentId, { grantId: ledgerEntryId });
@@ -645,21 +655,13 @@ function isLedgerError(error: unknown): error is StrictLedgerApiError | StrictLe
   return error instanceof StrictLedgerApiError || error instanceof StrictLedgerNetworkError;
 }
 
-// Signup bonus: never blocks the signup, safe to run twice, retried for up
-// to 6 days, inside the server's 7-day memory of the key (rule 6).
-// The user's bonus status is "pending", "granted" or "needs_review".
+// Signup bonus: never blocks the signup, and safe to run any number of times
+// (rule 6). The user's bonus status is "pending" or "granted".
 export async function grantSignupBonus(userId: string): Promise<void> {
   const user = await db.getUser(userId);
   if (user.signupBonus !== "pending") return;
-  if (Date.now() - user.createdAt.getTime() > 6 * 24 * 60 * 60 * 1000) {
-    // The key may be forgotten soon, so a retry could grant twice. Leave it
-    // to a human, once.
-    await db.setSignupBonus(userId, "needs_review");
-    console.error("signup bonus unconfirmed after 6 days; check it by hand", { userId });
-    return;
-  }
   try {
-    await ledger.addCredits(userId, 100, { idempotencyKey: `signup:${userId}` });
+    await ledger.addCredits(userId, 100, { once: "signup" });
     await db.setSignupBonus(userId, "granted");
   } catch (error) {
     // Don't fail the signup; this runs again on the user's next request.
@@ -678,18 +680,16 @@ export async function paymentWebhook(rawBody: string, signature: string): Promis
   // The customer and amount come from the verified event, which carries
   // metadata the app itself set when it created the checkout.
   const { paymentId, userId, credits } = event;
-  if (await db.paymentCredited(paymentId)) return new Response("ok");
   if (!(await db.userExists(userId))) return paymentForDeletedUser(paymentId);
   try {
-    await ledger.addCredits(userId, credits, { idempotencyKey: paymentId, reason: `payment ${paymentId}` });
+    // Once, however often and however late the provider sends it. The key is
+    // for finding the grant again, if the payment is refunded.
+    await ledger.addCredits(userId, credits, { once: paymentId, idempotencyKey: paymentId, reason: `payment ${paymentId}` });
   } catch (error) {
     if (error instanceof StrictLedgerApiError && error.code === "tenant_deleted") return paymentForDeletedUser(paymentId);
     console.error("payment not credited yet; the provider will retry", { paymentId, error });
     return new Response("retry later", { status: 503 });
   }
-  // INSERT ... ON CONFLICT (payment_id) DO NOTHING: a duplicate that got
-  // here first already recorded it, which is fine.
-  await db.recordPaymentCredited(paymentId);
   return new Response("ok");
 }
 

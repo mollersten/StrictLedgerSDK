@@ -137,6 +137,16 @@ export interface GrantParams {
    * Omit for credits that never expire, such as purchased top-ups.
    */
   expiresAt?: Date | string;
+  /**
+   * A name for these credits that works once per customer, for good, such as
+   * `monthly:2027-01` or a payment's id. A later grant with the same
+   * name adds nothing, whatever its amount, expiry and `idempotencyKey`, also
+   * when the credits have expired or been taken back: it resolves with
+   * `alreadyGranted: true`. (Only the very same call with the same
+   * `idempotencyKey` gets its first answer again, for 7 days.) Kept as long as the ledger, so put no personal data
+   * in it. 1 to 255 characters.
+   */
+  once?: string;
 }
 
 export interface ReserveParams {
@@ -192,7 +202,11 @@ export interface GrantResult {
   reservedCredits: number;
   /** The part of `availableCredits` that will expire. */
   expiringCredits: number;
+  /** How many this call added: 0 when `alreadyGranted`. */
   grantedCredits: number;
+  /** The customer had credits by the name `once` before, so nothing was added. */
+  alreadyGranted: boolean;
+  /** The grant's entry in the ledger. When `alreadyGranted`, the first one's. */
   ledgerEntryId: string;
   updatedAt: string;
   /** Set when the grant had `expiresAt`. */
@@ -278,6 +292,8 @@ export interface LedgerEntry {
    * keys were kept (December 2026).
    */
   idempotencyKey: string | null;
+  /** For a GRANT: the name it was given to be added only once. */
+  once: string | null;
   createdAt: string;
 }
 
@@ -1083,12 +1099,20 @@ export type ChargeOnceCallback<T> = (item: ChargeOnceItem) => Promise<T | NoChar
 export interface AddCreditsOptions {
   /** Make these credits expire then, e.g. at the end of a monthly allowance. */
   expiresAt?: Date | string;
+  /**
+   * Add these credits once per customer, for good. Use something that names
+   * them, such as `monthly:2027-01` or a payment's id: calling again
+   * with the same name adds nothing and returns the balance, whatever the
+   * amount and `expiresAt` are. No personal data: the name is kept as long as
+   * the ledger. See `GrantParams.once`.
+   */
+  once?: string;
   reason?: string;
   metadata?: Metadata;
   /**
-   * Makes the call safe to repeat, even from another process: the same key
-   * adds the credits once. Use something that names the top-up, such as an
-   * invoice id.
+   * Makes this call safe to repeat for 7 days, even from another process: the
+   * same call with the same key adds the credits once. For credits that must
+   * never be added twice, use `once`.
    */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1338,6 +1362,13 @@ export class StrictLedgerClient {
    *
    * @example
    * await ledger.addCredits("cus_123", 1000); // → 1000
+   *
+   * @example
+   * // A month's credits, once, however often this runs
+   * await ledger.addCredits("cus_123", 500, {
+   *   once: "monthly:2027-01",
+   *   expiresAt: new Date("2027-02-01T00:00:00Z"),
+   * });
    */
   async addCredits(tenantId: string, credits: number, options: AddCreditsOptions = {}): Promise<number> {
     if (!Number.isSafeInteger(credits) || credits <= 0) {
@@ -1587,6 +1618,7 @@ export class StrictLedgerClient {
         reason: params.reason,
         metadata: params.metadata,
         expires_at: params.expiresAt instanceof Date ? params.expiresAt.toISOString() : params.expiresAt,
+        once: params.once,
       },
       options,
     );
@@ -1596,6 +1628,7 @@ export class StrictLedgerClient {
       reservedCredits: num(body.reserved_credits),
       expiringCredits: num(body.expiring_credits),
       grantedCredits: num(body.granted_credits),
+      alreadyGranted: body.already_granted === true,
       ledgerEntryId: str(body.ledger_entry_id),
       updatedAt: str(body.updated_at),
       ...(typeof body.bucket_id === "string" ? { bucketId: body.bucket_id, expiresAt: str(body.expires_at) } : {}),
@@ -3000,6 +3033,7 @@ function toLedgerEntry(raw: Json): LedgerEntry {
       .map((b) => ({ bucketId: str(b.bucket_id), amount: num(b.amount) })),
     grantEntryId: typeof raw.grant_entry_id === "string" ? raw.grant_entry_id : null,
     idempotencyKey: typeof raw.idempotency_key === "string" ? raw.idempotency_key : null,
+    once: typeof raw.once === "string" ? raw.once : null,
     createdAt: str(raw.created_at),
   };
 }

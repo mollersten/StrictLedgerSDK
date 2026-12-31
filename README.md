@@ -12,7 +12,8 @@ process crashes.
   a mobile app.
 - Safe to retry. The client's own retries never charge a customer twice. For
   an event that can reach your code twice, such as a webhook or a double
-  click, pass its id as the `idempotencyKey`.
+  click, pass its id as the `idempotencyKey`. For credits you give, use
+  [`once`](#addcredits), which never forgets.
 - Refunds: give back all or part of any charge, never more than it took.
 - Test mode: a test key (`sl_test_…`) reaches separate test customers, never
   billed, so development and CI never touch real balances.
@@ -148,17 +149,46 @@ const balance = await ledger.addCredits("cus_123", 1000); // → 1000
 **Optional settings:**
 - `expiresAt`: make the credits expire then, such as at the end of the month.
   Expiring credits are spent first.
-- `idempotencyKey`: a name for this top-up, such as an invoice id. Calling
-  again with the same key adds nothing, so a retry after a crash can't give
-  credits twice.
+- `once`: a name for these credits, such as `monthly:2027-01` or a payment's id.
+  Each customer gets credits for a name once, for good.
+- `idempotencyKey`: makes this one call safe to repeat for 7 days. With `once`
+  you only need it to find the credits again by, if a payment is
+  [refunded](#reconcile-with-stripe).
 - `reason`, `metadata`: stored on the ledger entry.
+
+**Monthly credits:** name the month, and run it as often as you like:
 
 ```ts
 await ledger.addCredits("cus_123", 500, {
-  expiresAt: new Date("2026-12-31T23:59:59Z"),
-  idempotencyKey: `invoice:${invoiceId}`,
+  once: "monthly:2027-01",
+  expiresAt: new Date("2027-02-01T00:00:00Z"),
 });
 ```
+
+If the customer already has that month's credits, nothing is added, and you get
+the balance as it is. That's so even if the amount or the end date is another
+one now, or if the credits have expired or been
+[taken back](#take-back-a-grant).
+
+**From Stripe's `invoice.paid`:** let only an invoice that starts a period give
+credits. Someone who adds a seat in the middle of the month may get an invoice
+too, with another `billing_reason`:
+
+```ts
+const starts = invoice.billing_reason === "subscription_create" || invoice.billing_reason === "subscription_cycle";
+if (starts && invoice.total > 0) {
+  // The end of what was paid for, and a day more: a renewal takes about an hour
+  const end = Math.max(...invoice.lines.data.map((line) => line.period.end)) + 86_400;
+  await ledger.addCredits(customerId, 500, { once: invoice.id, expiresAt: new Date(end * 1000) });
+}
+```
+
+- **The end comes from the lines.** `invoice.period_end` looks back at the period
+  before, so with that the credits would be refused as already expired.
+- **Don't make the name from a date on the invoice.** On the one for a new seat,
+  the period starts the day the seat was added.
+
+Or [connect Stripe](#connect-stripe), and leave all of this to us.
 
 ### `charge`
 
@@ -1016,7 +1046,7 @@ works the same: put the two fields in the PaymentIntent's metadata.
   payment, as [below](#reconcile-with-stripe), and the invoice id (`in_…`) for a
   subscription's, nothing is added twice while you switch, but
   its `addCredits` throws `idempotency_key_mismatch` when we were first. With
-  another key, the credits are added twice.
+  another key, or only a `once` name, the credits are added twice.
 - **A free trial, or a new plan in the middle of a period**, adds nothing: use
   `addCredits` for those. The next renewal follows the metadata, so change it
   with the plan.
@@ -1422,7 +1452,7 @@ Common codes on `StrictLedgerApiError`:
   a call idempotent across process restarts as well:
 
   ```ts
-  await ledger.addCredits("cus_123", 500, { idempotencyKey: `invoice:${invoiceId}` });
+  await ledger.charge("cus_123", 5, { idempotencyKey: `order:${orderId}` });
   ```
 
   A key replays the first answer it got, except a hold or charge refused for
@@ -1434,6 +1464,9 @@ Common codes on `StrictLedgerApiError`:
   providers retry a webhook (Stripe: up to 3 days). After that, a repeated
   key acts again, but the ledger still shows what the first call wrote:
   `listLedger({ idempotencyKey })` finds it at any time.
+- **Credits you must never add twice:** pass [`once`](#addcredits) to
+  `addCredits` or `grant`. It isn't forgotten after 7 days, and it doesn't
+  matter if the amount is another one the second time.
 - **Same key at the same moment:** two calls with the same key and customer
   at once (duplicate webhooks, a double click) are taken one at a time: the
   later one waits for the first and gets its answer. Nothing is applied
@@ -1643,6 +1676,16 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.14
+
+0.15 adds an option and changes nothing you call:
+- `addCredits` and `grant` take `once`, a name that gives a customer credits one
+  time only (see [`addCredits`](#addcredits)). `grant` answers with
+  `alreadyGranted`, and ledger entries have `once`.
+- **Do you give credits already?** Names count from the first one you use.
+  Credits you've given without a name can be given once more with one. So start
+  with the next month, and keep your own check for payments from before.
 
 ## Upgrading from 0.13
 
@@ -1915,6 +1958,7 @@ curl https://api.strictledger.com/v1/credits/grant \
 | `tenant_id` | required | Your id for the customer |
 | `amount` | required | Credits to add, at least 1 |
 | `expires_at` | optional | Must be in the future and before the year 10000 (UTC). Without it, the credits never expire. |
+| `once` | optional | A name for these credits, 1 to 255 characters, such as `monthly:2026-12`. The tenant gets credits for it once. |
 | `reason` | optional | Shown on the ledger entry and the credit bucket |
 | `metadata` | optional | Stored on the ledger entry |
 
@@ -1934,7 +1978,20 @@ curl https://api.strictledger.com/v1/credits/grant \
 
 `bucket_id` and `expires_at` only appear for expiring credits.
 
+**Give credits once:** with `once`, the answer also has `already_granted`. When
+it's `true`, the tenant had credits by that name before, and nothing was added:
+`granted_credits` is 0, the balances are as they are now, and `ledger_entry_id` is
+the first grant's.
+- It isn't an error, whatever the amount, `expires_at` and `Idempotency-Key` are
+  this time.
+- A name is never forgotten, also when its credits have expired or been taken
+  back. To give them again on purpose, use another name.
+- A grant that's refused doesn't use up its name.
+- Names are per tenant, and kept as long as the ledger, so don't put personal
+  data in one.
+
 **Errors:**
+- 400 `invalid_once`: the name is empty, too long, or has control characters.
 - 403 `tenant_limit_reached`: a new tenant would go over your plan's tenant
   limit.
 - 422 `invalid_expires_at`: the expiry isn't in the future, or is past the
@@ -2308,6 +2365,7 @@ curl https://api.strictledger.com/v1/tenants/cus_123/wallet \
       "metadata": {},
       "grant_entry_id": null,
       "idempotency_key": "4d8a9515-00cc-4421-8753-c3996a5d3cda:commit",
+      "once": null,
       "created_at": "2026-11-27T14:11:42.042317Z"
     }
   ]
@@ -2328,7 +2386,8 @@ curl https://api.strictledger.com/v1/tenants/cus_123/wallet \
 - `REVOKE`: unspent credits taken back from a grant (see
   [revoke](#post-v1creditsrevoke)). `grant_entry_id` is the grant's id.
 
-`buckets` shows which expiring-credit grants the credits moved from or to.
+`buckets` shows which expiring-credit grants the credits moved from or to, and
+`once` the name of a `GRANT` that was given one.
 
 **Errors:** 404 `wallet_not_found` if the tenant has never been granted
 credits.
