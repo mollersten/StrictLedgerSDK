@@ -103,7 +103,9 @@ else. The code samples below follow the rules; copy their shape.
      A payment provider can make a second invoice in the same month, for an
      added seat say: only give a subscription's credits for an invoice that
      starts a period (in Stripe, `billing_reason` `subscription_create` or
-     `subscription_cycle`), and use that invoice's id.
+     `subscription_cycle`), and use that invoice's id. Whether the period is
+     paid is in the invoice's lines, not in its total:
+     https://strictledger.com/blog/stripe-webhooks-subscriptions has the code.
    - **If the app already gives credits without names,** those don't count: the
      same payment or month would be given once more under a name. So when you
      change an existing app, start names with new customers and the next month,

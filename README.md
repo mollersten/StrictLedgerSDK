@@ -55,6 +55,10 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.15.0](#upgrading-from-0150)
+- [Upgrading from 0.14](#upgrading-from-014)
+- [Upgrading from 0.13](#upgrading-from-013)
+- [Upgrading from 0.12](#upgrading-from-012)
 - [Upgrading from 0.11](#upgrading-from-011)
 - [Upgrading from 0.10](#upgrading-from-010)
 - [Upgrading from 0.9](#upgrading-from-09)
@@ -170,25 +174,21 @@ the balance as it is. That's so even if the amount or the end date is another
 one now, or if the credits have expired or been
 [taken back](#take-back-a-grant).
 
-**From Stripe's `invoice.paid`:** let only an invoice that starts a period give
-credits. Someone who adds a seat in the middle of the month may get an invoice
-too, with another `billing_reason`:
+**For a subscription in Stripe,** [connect Stripe](#connect-stripe) and leave
+this to us. To do it in your own webhook, use the id of the invoice as the name:
 
 ```ts
-const starts = invoice.billing_reason === "subscription_create" || invoice.billing_reason === "subscription_cycle";
-if (starts && invoice.total > 0) {
-  // The end of what was paid for, and a day more: a renewal takes about an hour
-  const end = Math.max(...invoice.lines.data.map((line) => line.period.end)) + 86_400;
-  await ledger.addCredits(customerId, 500, { once: invoice.id, expiresAt: new Date(end * 1000) });
-}
+await ledger.addCredits(customerId, 500, { once: invoice.id, expiresAt });
 ```
 
-- **The end comes from the lines.** `invoice.period_end` looks back at the period
-  before, so with that the credits would be refused as already expired.
-- **Don't make the name from a date on the invoice.** On the one for a new seat,
-  the period starts the day the seat was added.
+Which invoices pay for a new month takes some care. Someone who adds a seat may
+get an invoice in the middle of the month. A change to a cheaper plan can make a
+paid month's total negative. And a setup fee makes the total positive during a
+free trial. [This post](https://strictledger.com/blog/stripe-webhooks-subscriptions)
+has the code for it, and for when the credits end.
 
-Or [connect Stripe](#connect-stripe), and leave all of this to us.
+Don't make the name from a date on the invoice: for a new seat, its period starts
+the day the seat was added.
 
 ### `charge`
 
@@ -1050,6 +1050,9 @@ works the same: put the two fields in the PaymentIntent's metadata.
 - **A free trial, or a new plan in the middle of a period**, adds nothing: use
   `addCredits` for those. The next renewal follows the metadata, so change it
   with the plan.
+- **What else is on a subscription's invoice doesn't matter,** only whether the
+  period itself costs something: not what was left of the old plan, a setup fee
+  or a credit you gave.
 - **A refund of a subscription's payment** takes nothing back, since the credits
   expire with the period. To take them back at once:
 
@@ -1676,6 +1679,14 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.15.0
+
+0.15.1 changes nothing you call. If you run the
+[check for missed payments](#find-missed-payments), upgrade: it now judges a
+subscription's invoice by what the month itself costs, as the connection does.
+An older version misses a paid month after a change to a cheaper plan, and
+`--fix` gives credits for a free trial that has a setup fee.
 
 ## Upgrading from 0.14
 

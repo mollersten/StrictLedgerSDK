@@ -98,6 +98,16 @@ class Stripe {
 
 // ---------------------------------------------------------------------------
 
+/** A line of an invoice, in cents: the subscription's item, what a change of plan left, or an extra. */
+const line = (kind: string, amount: number, end: number, discount = 0) => ({
+  description: "Jane's plan", amount, discount_amounts: discount ? [{ amount: discount, discount: "di_1" }] : [],
+  parent: kind === "extra"
+    ? { type: "invoice_item_details", invoice_item_details: { proration: false }, subscription_item_details: null }
+    : { type: "subscription_item_details", subscription_item_details: { proration: kind === "proration", subscription: "sub_1" }, invoice_item_details: null },
+  pricing: { price_details: { price: "price_1", product: "prod_1" } },
+  period: { start: end - 30 * DAY, end },
+});
+
 await check("checkStripe shows what never arrived, changes nothing, and does it with fix", async () => {
   const stripe = new Stripe();
   const ledger = stripe.client();
@@ -107,7 +117,7 @@ await check("checkStripe shows what never arrived, changes nothing, and does it 
   const invoice = {
     id: id("in"), billing_reason: "subscription_cycle", total: 4900, currency: "usd", customer_name: "Jane Doe",
     parent: { subscription_details: { metadata: fields(sub, 5000) } },
-    lines: { data: [{ description: "Jane's plan", period: { start: ends - 30 * DAY, end: ends } }] },
+    lines: { has_more: false, data: [line("item", 4900, ends)] },
   };
   stripe.events = [
     // A checkout is two events, and so is a refund: each is listed once.
@@ -187,6 +197,41 @@ await check("checkStripe lists a payment that is added only once, not as a probl
     assert.deepEqual([(fix ? result.fixed : result.missing).map((i) => i.paymentId), result.problems, result.ok], [[invoice], [], fix]);
   }
   assert.deepEqual([(await ledger.checkStripe({ stripeKey })).ok, await ledger.getBalance(cus)], [true, 50]);
+});
+
+await check("checkStripe goes by what a subscription's month costs, like the webhook", async () => {
+  const stripe = new Stripe();
+  const ledger = stripe.client();
+  const end = Math.floor(Date.now() / 1000) + 30 * DAY;
+  const invoice = (reason: string, total: number, data: unknown[]) => {
+    const [cus, it] = [customer(), id("in")];
+    stripe.events.push(event("invoice.paid", { id: it, billing_reason: reason, total, currency: "usd", parent: { subscription_details: { metadata: fields(cus, 50) } }, lines: { has_more: false, data } }));
+    return it;
+  };
+  // A change to a cheaper plan, also as older versions of Stripe write it; then
+  // a trial with a setup fee, and a full discount.
+  const old = (kind: string, amount: number) => ({ ...line(kind, amount, end), parent: undefined, type: kind === "item" ? "subscription" : "invoiceitem", proration: kind === "proration" });
+  const paid = [
+    invoice("subscription_cycle", -1196, [line("proration", -4077, end), line("proration", 981, end), line("item", 1900, end)]),
+    invoice("subscription_cycle", -1196, [old("proration", -4077), old("proration", 981), old("item", 1900)]),
+  ];
+  invoice("subscription_create", 5000, [line("extra", 5000, end), line("item", 0, end)]);
+  invoice("subscription_cycle", 0, [line("item", 1900, end, 1900)]);
+  const { missing, problems } = await ledger.checkStripe({ stripeKey });
+  assert.deepEqual([missing.map((i) => i.paymentId).sort(), problems], [[...paid].sort(), []]);
+  // After many changes of seats, the month itself isn't in the event.
+  stripe.events = [];
+  const now = Math.floor(Date.now() / 1000);
+  const many = invoice("subscription_cycle", 24_393, Array.from({ length: 10 }, (_, i) => line("proration", i % 2 ? 9000 : -7000, now)));
+  const renewal = (stripe.events[0] as { data: { object: Record<string, unknown> & { lines: Record<string, unknown> } } }).data.object;
+  renewal.lines.has_more = true;
+  Object.assign(renewal, { period_start: now - 31 * DAY, period_end: now });
+  const { fixed } = await ledger.checkStripe({ stripeKey, fix: true });
+  assert.deepEqual(fixed.map((i) => i.paymentId), [many]);
+  const { nextExpiryAt } = await ledger.getWallet(fixed[0]!.tenantId!);
+  assert.ok(new Date(nextExpiryAt!).getTime() / 1000 > now + 31 * DAY, String(nextExpiryAt));
+  // No text of a line, and no ids of products or prices.
+  assert.doesNotMatch(JSON.stringify(stripe.toUs), /Jane|price_|prod_/);
 });
 
 await check("checkStripe reads every page and sends the oldest first", async () => {

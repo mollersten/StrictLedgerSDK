@@ -2868,11 +2868,12 @@ function toOurEvent(event: Json): Json | undefined {
   if (type === "invoice.paid") {
     const details = [isRecord(object.parent) ? object.parent.subscription_details : undefined, object.subscription_details];
     metadata = details.map((d) => our(isRecord(d) ? d.metadata : undefined)).find((m) => m.strictledger_credits) ?? {};
-    const lines = isRecord(object.lines) && Array.isArray(object.lines.data) ? object.lines.data.filter(isRecord) : [];
+    const list = isRecord(object.lines) ? object.lines : {};
+    const lines = Array.isArray(list.data) ? list.data.filter(isRecord) : [];
     kept = {
-      ...pick(["id", "billing_reason", "total", "currency"]),
+      ...pick(["id", "billing_reason", "total", "currency", "period_start", "period_end"]),
       parent: { subscription_details: { metadata } },
-      lines: { data: lines.map((line) => ({ period: { end: isRecord(line.period) ? line.period.end : undefined } })) },
+      lines: { has_more: list.has_more, data: lines.map(toOurLine) },
     };
   } else if (type === "payment_intent.succeeded") {
     metadata = our(object.metadata);
@@ -2888,6 +2889,20 @@ function toOurEvent(event: Json): Json | undefined {
   if (metadata && !metadata.strictledger_credits) return undefined;
   const { id: eventId, created, livemode } = event;
   return { id: eventId, type, created, livemode, data: { object: kept } };
+}
+
+/** What a line of an invoice costs, whether it's from the subscription, and its end. */
+function toOurLine(line: Json): Json {
+  const item = isRecord(line.parent) ? line.parent.subscription_item_details : undefined;
+  const discounts = Array.isArray(line.discount_amounts) ? line.discount_amounts.filter(isRecord) : [];
+  return {
+    amount: line.amount,
+    discount_amounts: discounts.map((discount) => ({ amount: discount.amount })),
+    period: { end: isRecord(line.period) ? line.period.end : undefined },
+    ...(isRecord(item) ? { parent: { subscription_item_details: { proration: item.proration } } } : {}),
+    // Where Stripe versions before 2025-03-31 say it.
+    ...stripUndefined({ type: line.type, proration: line.proration }),
+  };
 }
 
 function toStripeCheckItem(event: Json, raw: Json): StripeCheckItem {
