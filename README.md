@@ -1022,7 +1022,7 @@ works the same: put the two fields in the PaymentIntent's metadata.
 | What happens in Stripe | What happens to the credits |
 | --- | --- |
 | A payment with both fields succeeds (a bank payment: when the money arrives) | They're added, once, however often Stripe reports it |
-| A subscription's first invoice or a renewal is paid | They're added, and expire a day after the period |
+| A subscription's first invoice or a renewal is paid, or a trial is ended early and paid | They're added, and expire a day after the period |
 | A payment is refunded, all or part of it | The same share is taken back, as far as it's unspent |
 | A dispute withdraws the money | The same as a refund |
 | The refund fails, or you win the dispute | What was taken is given back, without an expiry date |
@@ -1049,7 +1049,11 @@ works the same: put the two fields in the PaymentIntent's metadata.
   another key, or only a `once` name, the credits are added twice.
 - **A free trial, or a new plan in the middle of a period**, adds nothing: use
   `addCredits` for those. The next renewal follows the metadata, so change it
-  with the plan.
+  with the plan. If the change starts a new period today, such as from a free
+  plan to a paid one, its credits are added only when no unused time is given
+  back and the customer has no credit balance in Stripe. Otherwise a customer
+  could switch plans back and forth, and collect credits each time for next to
+  nothing. That goes for a trial that's ended early too.
 - **What else is on a subscription's invoice doesn't matter,** only whether the
   period itself costs something: not what was left of the old plan, a setup fee
   or a credit you gave.

@@ -215,6 +215,10 @@ await check("checkStripe goes by what a subscription's month costs, like the web
     invoice("subscription_cycle", -1196, [line("proration", -4077, end), line("proration", 981, end), line("item", 1900, end)]),
     invoice("subscription_cycle", -1196, [old("proration", -4077), old("proration", 981), old("item", 1900)]),
   ];
+  // A trial that's ended early; and one with a balance to pay with, which isn't.
+  paid.push(invoice("subscription_update", 1900, [line("item", 1900, end)]));
+  invoice("subscription_update", 1900, [line("item", 1900, end)]);
+  Object.assign((stripe.events.at(-1) as { data: { object: object } }).data.object, { starting_balance: -1287 });
   invoice("subscription_create", 5000, [line("extra", 5000, end), line("item", 0, end)]);
   invoice("subscription_cycle", 0, [line("item", 1900, end, 1900)]);
   const { missing, problems } = await ledger.checkStripe({ stripeKey });

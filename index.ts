@@ -2871,7 +2871,7 @@ function toOurEvent(event: Json): Json | undefined {
     const list = isRecord(object.lines) ? object.lines : {};
     const lines = Array.isArray(list.data) ? list.data.filter(isRecord) : [];
     kept = {
-      ...pick(["id", "billing_reason", "total", "currency", "period_start", "period_end"]),
+      ...pick(["id", "billing_reason", "total", "currency", "period_start", "period_end", "starting_balance"]),
       parent: { subscription_details: { metadata } },
       lines: { has_more: list.has_more, data: lines.map(toOurLine) },
     };
