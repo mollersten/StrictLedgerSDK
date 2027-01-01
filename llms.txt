@@ -77,9 +77,16 @@ else. The code samples below follow the rules; copy their shape.
 
    For a subscription, `mode: "subscription"` and the same two fields under
    `subscription_data.metadata`: that many credits every period, expiring a day
-   after it. These still need `addCredits` or `revokeGrant` from the app: a free
-   trial, a change of plan in the middle of a period, and a refund of a
-   subscription's payment. Credits are always written as plain digits. For
+   after it. A change to the subscription adds them by itself too when it makes
+   Stripe start a new period today and charge for all of it, so never add those
+   in the app, or the customer gets them twice. Examples: a free trial that's
+   ended early, a free plan that becomes a paid one with a new period from today,
+   and a billing date moved to today with `proration_behavior: "none"`. It adds
+   nothing when Stripe gives back unused time, or when the customer has a credit
+   balance in Stripe. Then, and for any other change before the renewal, the app
+   decides and uses `addCredits`, as it does for the start of a free trial. After
+   a refund of a subscription's payment, the app uses `revokeGrant`. Credits are
+   always written as plain digits. For
    payments that never arrived, don't write a check of your own: suggest running
    `npx strictledger-sdk check-stripe` every night (SDK 0.11 or later; see "Find
    missed payments" in the README). Ask the

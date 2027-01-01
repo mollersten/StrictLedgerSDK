@@ -1022,7 +1022,7 @@ works the same: put the two fields in the PaymentIntent's metadata.
 | What happens in Stripe | What happens to the credits |
 | --- | --- |
 | A payment with both fields succeeds (a bank payment: when the money arrives) | They're added, once, however often Stripe reports it |
-| A subscription's first invoice or a renewal is paid, or a trial is ended early and paid | They're added, and expire a day after the period |
+| A subscription's first invoice or a renewal is paid, or a change that starts a whole new period today (see below) | They're added, and expire a day after the period |
 | A payment is refunded, all or part of it | The same share is taken back, as far as it's unspent |
 | A dispute withdraws the money | The same as a refund |
 | The refund fails, or you win the dispute | What was taken is given back, without an expiry date |
@@ -1047,16 +1047,19 @@ works the same: put the two fields in the PaymentIntent's metadata.
   subscription's, nothing is added twice while you switch, but
   its `addCredits` throws `idempotency_key_mismatch` when we were first. With
   another key, or only a `once` name, the credits are added twice.
-- **A free trial, or a new plan in the middle of a period**, adds nothing: use
-  `addCredits` for those. The next renewal follows the metadata, so change it
-  with the plan. If the change starts a new period today, such as from a free
-  plan to a paid one, its credits are added only when no unused time is given
-  back and the customer has no credit balance in Stripe. Otherwise a customer
+- **When a change makes Stripe start a new period today and charge for all of
+  it,** that period's credits are added by themselves, so don't add them yourself
+  too. Examples: a free trial that's ended early, a free plan that becomes a paid
+  one with a new period from today, and a billing date moved to today with
+  `proration_behavior: "none"`. Nothing is added when Stripe gives back unused
+  time, or when the customer has a credit balance in Stripe. Otherwise a customer
   could switch plans back and forth, and collect credits each time for next to
-  nothing. That goes for a trial that's ended early too.
-- **What else is on a subscription's invoice doesn't matter,** only whether the
-  period itself costs something: not what was left of the old plan, a setup fee
-  or a credit you gave.
+  nothing.
+- **Any other change before the renewal, and the start of a free trial,** adds
+  nothing: use `addCredits` for those. The next renewal follows the metadata, so
+  change it with the plan.
+- **On a first invoice or a renewal, only the period's own price matters:** not
+  what was left of the old plan, a setup fee or a credit you gave.
 - **A refund of a subscription's payment** takes nothing back, since the credits
   expire with the period. To take them back at once:
 
