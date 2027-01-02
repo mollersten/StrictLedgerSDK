@@ -1495,9 +1495,9 @@ Limits depend on your plan, and are counted in **actions** a minute:
 | Plan | Price | Rate | Burst | Hourly line | Flex ceiling | Reads |
 | --- | --- | --- | --- | --- | --- | --- |
 | Free | $0, no card needed | 5 a minute | 20 | 300 | none (60 a minute in its grace period) | 10 a second |
-| Basic | $19 a month | 60 a minute | 150 | 3,600 | 300 a minute, bursts of 750 | 50 a second |
-| Startup | $79 a month | 300 a minute | 750 | 18,000 | 1,800 a minute, bursts of 4,000 | 250 a second |
-| Scale | $349 a month | 1,800 a minute | 4,000 | 108,000 | 3,600 a minute, bursts of 7,500 | 1,000 a second |
+| Basic | $19 a month, or $190 a year | 60 a minute | 150 | 3,600 | 300 a minute, bursts of 750 | 50 a second |
+| Startup | $79 a month, or $790 a year | 300 a minute | 750 | 18,000 | 1,800 a minute, bursts of 4,000 | 250 a second |
+| Scale | $349 a month, or $3,490 a year | 1,800 a minute | 4,000 | 108,000 | 3,600 a minute, bursts of 7,500 | 1,000 a second |
 | Trial | 7 days free, with a card | as Scale, in Flex mode | | | | |
 
 Larger custom (Enterprise) plans are available.
@@ -1544,9 +1544,26 @@ actions at once, then one every 12 seconds.
   emailed an offer to drop to it: the lower price from the next invoice, its
   limits from then (this month is already paid for). The offer can be muted
   for 90 days. Basic is never moved to Free.
-- **Renewal reminder:** 72 hours before each renewal, the owner is emailed
-  its date and the amount to be charged, including a plan change that lands
-  before it (and what declining a running upgrade would charge instead).
+- **Renewal reminder:** 72 hours before each renewal that costs anything, the
+  owner is emailed its date and the amount to be charged, including a plan
+  change that lands before it (and what declining a running upgrade would
+  charge instead).
+
+**Paying for a year:** a year costs ten months. The owner chooses it on the
+account page, once the trial has its quote or later, and it starts with the
+next bill. Everything above goes on month by month:
+- A month on a higher plan costs the difference between the monthly prices,
+  such as $270 for Scale in a year of Startup. The rest of the year can also
+  be moved up, at the yearly prices.
+- A month on a lower plan gives a twelfth of the difference between the
+  yearly prices off the next year, such as $50 for Basic in a year of
+  Startup. Moving back up to the year's own plan costs nothing for the
+  months that are paid for. In the year's last month, it also puts the next
+  year on that plan.
+- After it comes another year, unless the owner chose to pay monthly or
+  cancelled. A year that has started isn't refunded.
+- If a busy month's payment fails, the account has 48 hours as always. Then
+  it goes back to the plan its year is paid for, in Hard Cap mode.
 
 **The free plan's grace period:** a free account refused when its clock hour
 already has 250 actions, or that reaches 300 in an hour, gets a one-time
@@ -2745,7 +2762,8 @@ the API itself, before any plan limit.
 - **Past the API's capacity, requests wait instead of failing.** Of about 10
   million requests, none failed; the steps that didn't pass were only too slow.
   Keep the SDK's default timeout and retries, so that a slow request is retried
-  with the same idempotency key.
+  with the same idempotency key. Or pass your own `idempotencyKey`, and if the
+  call fails, send the charge again with it.
 - **Credits stayed correct.** After each run, every wallet's balance matched
   the sum of its ledger entries, and no hold was left open.
 
